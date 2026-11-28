@@ -6,7 +6,9 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import secrets
+import stat
 import sys
 import webbrowser
 from pathlib import Path
@@ -236,6 +238,13 @@ def cmd_export_credential(args) -> int:
     sealing tool (systemd-creds encrypt). Refused when stdout is a terminal, so it never lands on a screen."""
     if sys.stdout.isatty():
         return _err("export-credential writes a secret: pipe it into the sealing tool, never to a terminal")
+    try:
+        mode = os.fstat(sys.stdout.fileno()).st_mode
+    except (OSError, ValueError):
+        mode = 0
+    if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+        # a `> file` redirect would leave the secret in a file at the shell's umask
+        return _err("export-credential writes a secret: pipe it into the sealing tool, never into a file")
     cfg = Config.load()
     if args.what == "client":
         key = CLIENT_KEY
@@ -243,10 +252,16 @@ def cmd_export_credential(args) -> int:
         alias = validate_alias(args.what)
         if alias not in cfg.accounts:
             return _err(f"no account {alias!r}")
+        if SCOPE_COMPOSE in cfg.accounts[alias].scopes:
+            return _err(f"account {alias!r} holds the gmail.compose (draft and send) grant; a service copy is read-only, "
+                        f"so re-add it read-only (`mabus-mailroom add {alias}` without --drafts or --send) first")
         key = account_key(alias)
     value = _open_store(cfg).get(key)
     if not value:
         return _err(f"nothing stored under {key}")
+    if args.what != "client" and SCOPE_COMPOSE in (value.get("scopes") or []):
+        return _err(f"the stored token of {args.what!r} carries the gmail.compose (draft and send) grant; a service "
+                    f"copy is read-only, so re-add the account read-only first")
     sys.stdout.write(json.dumps(value, separators=(",", ":")))
     sys.stdout.flush()
     return 0

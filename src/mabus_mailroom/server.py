@@ -183,11 +183,11 @@ def _register_calendar_tools(mcp: MCPServer, service: MultiGmail) -> None:
     @_tool_errors
     async def list_events(
         account: Alias,
-        start: Annotated[str, Field(description="YYYY-MM-DD or RFC 3339 with offset, e.g. 2026-11-28T00:00:00-07:00",
-                                    max_length=40)],
-        end: Annotated[str, Field(description="YYYY-MM-DD or RFC 3339 with offset; at most 62 days after start",
-                                  max_length=40)],
-        calendar_id: Annotated[str, Field(description="'primary' or an id from list_calendars", max_length=330)] = "primary",
+        start: Annotated[str, Field(description="YYYY-MM-DD (midnight in the server's local time zone) or RFC 3339 "
+                                                "with offset, e.g. 2026-11-28T00:00:00-07:00", max_length=40)],
+        end: Annotated[str, Field(description="YYYY-MM-DD (local midnight) or RFC 3339 with offset; at most 62 days "
+                                              "after start", max_length=40)],
+        calendar_id: Annotated[str, Field(description="'primary' or an id from list_calendars", max_length=321)] = "primary",
         max_results: Annotated[int, Field(ge=1, le=250)] = 50,
     ) -> str:
         """Events of one calendar between start and end, recurring events expanded, ordered by start time."""

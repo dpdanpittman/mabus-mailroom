@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import re
 import datetime as _dt
 import time
@@ -60,18 +61,20 @@ class CalendarLike(Protocol):
 
 # "primary" or a calendar id as Google returns them (an address, or a group/import id ending in a Google domain)
 _CAL_ID_RE = re.compile(r"^(primary|[A-Za-z0-9._%+#-]{1,200}@[A-Za-z0-9.-]{1,120})$")
+CAL_ID_CHARS = 321          # the longest id _CAL_ID_RE accepts: list_calendars never shows one list_events refuses
 MAX_EVENT_DAYS = 62
 MAX_EVENTS = 250
 EVENT_DESCRIPTION_CHARS = 600
 
 
 def _parse_when(value: str, what: str) -> _dt.datetime:
-    """YYYY-MM-DD (midnight UTC) or an RFC 3339 time with an offset or Z."""
+    """YYYY-MM-DD (midnight in the server's own time zone, so "today" is the local day) or an RFC 3339 time with an
+    offset or Z."""
     if not isinstance(value, str) or len(value) > 40:
         raise ToolError(f"{what} must be YYYY-MM-DD or an RFC 3339 time such as 2026-11-28T00:00:00-07:00")
     try:
         if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
-            return _dt.datetime.fromisoformat(value).replace(tzinfo=_dt.timezone.utc)
+            return _dt.datetime.fromisoformat(value).astimezone()
         t = _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         raise ToolError(f"{what} must be YYYY-MM-DD or an RFC 3339 time such as 2026-11-28T00:00:00-07:00") from None
@@ -372,10 +375,11 @@ class MultiGmail:
         self._rate.check()
         acc = self.calendar_account(account)
         items = await self._call(self.calendars[acc.alias].list_calendars())
-        cals = [{"id": cap_field(c.get("id"), 256), "summary": cap_field(c.get("summary"), self.limits.subject_chars),
+        more = bool(getattr(items, "truncated", False))
+        cals = [{"id": cap_field(c.get("id"), CAL_ID_CHARS), "summary": cap_field(c.get("summary"), self.limits.subject_chars),
                  "primary": bool(c.get("primary")), "access_role": cap_field(c.get("accessRole"), 32),
                  "time_zone": cap_field(c.get("timeZone"), 64)} for c in items]
-        return wrap_untrusted("calendars", {"account": acc.alias, "calendars": cals})
+        return wrap_untrusted("calendars", {"account": acc.alias, "calendars": cals, "truncated": more})
 
     async def list_events(self, account: str, start: str, end: str, calendar_id: str = "primary",
                           max_results: int = 50) -> str:
@@ -407,8 +411,14 @@ class MultiGmail:
                 "attendees": len(e.get("attendees") or []),
                 "transparency": cap_field(e.get("transparency"), 16),
             })
+        # one response stays within the same budget as the mail tools (limits.response_chars): later events are
+        # dropped and the answer says so
+        truncated = len(items) > n
+        while events and len(json.dumps(events, ensure_ascii=False)) > self.limits.response_chars:
+            events.pop()
+            truncated = True
         data = {"account": acc.alias, "calendar_id": calendar_id, "start": t0.isoformat(), "end": t1.isoformat(),
-                "returned": len(events), "events": events}
+                "returned": len(events), "truncated": truncated, "events": events}
         return wrap_untrusted("events", data)
 
     async def get_attachment(self, account: str, message_id: str, part_id: str) -> str:

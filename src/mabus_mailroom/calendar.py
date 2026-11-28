@@ -25,6 +25,11 @@ class CalendarError(Exception):
 TokenGetter = Callable[[bool], Awaitable[str]]
 
 
+class CalendarList(list):
+    """list_calendars' answer; truncated is True when Google had more pages than were read."""
+    truncated = False
+
+
 class CalendarClient:
     def __init__(self, http: httpx.AsyncClient, get_token: TokenGetter):
         self._http = http
@@ -46,7 +51,7 @@ class CalendarClient:
         return resp.json() if resp.content else {}
 
     async def list_calendars(self) -> list[dict]:
-        out: list[dict] = []
+        out = CalendarList()
         params: dict = {"maxResults": 250}
         for _ in range(4):   # at most 1,000 calendars; nobody has more
             data = await self._get("/users/me/calendarList", params)
@@ -54,10 +59,15 @@ class CalendarClient:
             if not data.get("nextPageToken"):
                 break
             params = {"maxResults": 250, "pageToken": data["nextPageToken"]}
+        else:
+            out.truncated = True
         return out
 
     async def list_events(self, calendar_id: str, time_min: str, time_max: str, max_results: int) -> list[dict]:
         params = {"timeMin": time_min, "timeMax": time_max, "singleEvents": "true", "orderBy": "startTime",
                   "maxResults": max_results}
         data = await self._get(f"/calendars/{quote(calendar_id, safe='')}/events", params)
-        return (data.get("items") or [])[:max_results]
+        # one page only: up to max_results + 1 are kept so the caller can tell more existed (it shows max_results)
+        items = data.get("items") or []
+        return items[:max_results] + (items[max_results:max_results + 1] if data.get("nextPageToken") or
+                                      len(items) > max_results else [])

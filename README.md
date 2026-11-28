@@ -261,12 +261,18 @@ calendar (for example a gateway that serves scheduled jobs), run a separate copy
   mode readonly, read scopes only, store `credentials`. No secret is in it.
 - `mabus-mailroom export-credential client` and `export-credential <alias>` print one
   stored secret as JSON into a pipe, for a sealing tool such as `systemd-creds encrypt`.
-  They refuse to print to a terminal.
+  They write only into a pipe: never to a terminal, never into a file. An account that
+  holds the draft and send grant (`gmail.compose`) is refused: re-add it read-only first.
 - The copy reads its secrets from `$CREDENTIALS_DIRECTORY` (systemd `LoadCredential=`
   files `mailroom-client` and `mailroom-account-<alias>`). That store is read-only.
 - `mabus-mailroom serve --http 127.0.0.1:PORT` serves streamable HTTP on a loopback
   address only, always read-only: no draft or send tool is registered. It has no client
-  authentication of its own, so put it behind something that has.
+  authentication of its own, so put it behind something that has, and keep other local
+  users from reaching the port (a firewall rule by user, for example).
+
+Calendar tools: `list_events` takes `start` and `end` as `YYYY-MM-DD` (midnight in the
+server's own time zone) or an RFC 3339 time with an offset. One answer stays within the
+same size budget as the mail tools; when events were left out it says `"truncated": true`.
 
 ## Sending, and the confirmation step
 

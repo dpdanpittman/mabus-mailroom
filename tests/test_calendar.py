@@ -116,7 +116,9 @@ async def test_tools_only_listed_when_an_account_has_calendar():
     async with Client(build_server(svc)) as client:
         names = {t.name for t in (await client.list_tools()).tools}
         assert {"list_calendars", "list_events"} <= names
-        assert (await client.list_tools()).tools[0].annotations.read_only_hint is True
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+        assert tools["list_calendars"].annotations.read_only_hint is True
+        assert tools["list_events"].annotations.read_only_hint is True
         res = await client.call_tool("list_events", {"account": "home", "start": "2026-11-28", "end": "2026-11-29"})
         assert not res.is_error and "UNTRUSTED_EMAIL kind=events" in text(res)
         res = await client.call_tool("list_events", {"account": "work", "start": "2026-11-28", "end": "2026-11-29"})
@@ -230,25 +232,41 @@ def test_export_credential_refuses_a_terminal(monkeypatch, capsys):
     assert cli.main(["export-credential", "client"]) == 1
 
 
+class Pipe:
+    """A real pipe as stdout: export-credential writes only into a pipe or socket."""
+
+    def __init__(self):
+        import os
+        r, w = os.pipe()
+        self.r, self.w = os.fdopen(r, "r"), os.fdopen(w, "w")
+
+    def value(self):
+        self.w.close()
+        return self.r.read()
+
+
+class DictStore:
+    name = "keyring"
+
+    def __init__(self):
+        self.data = {}
+
+    def get(self, k):
+        return self.data.get(k)
+
+
 def test_export_credential_and_service_config(monkeypatch):
-    class DictStore:
-        name = "keyring"
-        data = {}
-
-        def get(self, k):
-            return self.data.get(k)
-
     store = DictStore()
     fake_rt = "1//" + "fake-" + "rt"
     store.data["account:home"] = {"refresh_token": fake_rt, "scopes": [SCOPE_READONLY, SCOPE_CALENDAR_READONLY]}
-    cfg = config_with(home=MODE_DRAFTS)
-    cfg.accounts["home"].scopes = [SCOPE_READONLY, SCOPE_COMPOSE, SCOPE_CALENDAR_READONLY]
+    cfg = config_with(home=MODE_READONLY)
+    cfg.accounts["home"].scopes = [SCOPE_READONLY, SCOPE_CALENDAR_READONLY]
     monkeypatch.setattr(Config, "load", classmethod(lambda cls, path=None: cfg))
     monkeypatch.setattr(cli, "_open_store", lambda c, requested=None, args=None: store)
-    out = io.StringIO()
-    monkeypatch.setattr("sys.stdout", out)
+    out = Pipe()
+    monkeypatch.setattr("sys.stdout", out.w)
     assert cli.main(["export-credential", "home"]) == 0
-    assert json.loads(out.getvalue())["refresh_token"] == fake_rt
+    assert json.loads(out.value())["refresh_token"] == fake_rt
     out2 = io.StringIO()
     monkeypatch.setattr("sys.stdout", out2)
     assert cli.main(["service-config", "--aliases", "home"]) == 0
@@ -259,3 +277,73 @@ def test_export_credential_and_service_config(monkeypatch):
     assert SCOPE_CALENDAR_READONLY in sc["accounts"]["home"]["scopes"]
     assert fake_rt not in out2.getvalue()
     assert cli.main(["service-config", "--aliases", "nobody"]) == 1
+
+
+def test_export_credential_refuses_a_compose_grant_and_a_file(monkeypatch, tmp_path):
+    """Review 2026-11-28: the read-only service copy never gets a draft/send-capable refresh token, and the secret
+    never lands in a file through a `> file` redirect."""
+    store = DictStore()
+    fake_rt = "1//" + "fake-" + "rt"
+    cfg = config_with(home=MODE_DRAFTS)
+    cfg.accounts["home"].scopes = [SCOPE_READONLY, SCOPE_COMPOSE, SCOPE_CALENDAR_READONLY]
+    store.data["account:home"] = {"refresh_token": fake_rt, "scopes": [SCOPE_READONLY, SCOPE_COMPOSE]}
+    monkeypatch.setattr(Config, "load", classmethod(lambda cls, path=None: cfg))
+    monkeypatch.setattr(cli, "_open_store", lambda c, requested=None, args=None: store)
+    out = Pipe()
+    monkeypatch.setattr("sys.stdout", out.w)
+    assert cli.main(["export-credential", "home"]) == 1
+    cfg.accounts["home"].scopes = [SCOPE_READONLY]                       # config says read-only, the token does not
+    assert cli.main(["export-credential", "home"]) == 1
+    assert fake_rt not in out.value()
+    f = open(tmp_path / "leak.json", "w")
+    monkeypatch.setattr("sys.stdout", f)
+    store.data["account:home"]["scopes"] = [SCOPE_READONLY]
+    assert cli.main(["export-credential", "home"]) == 1
+    f.close()
+    assert (tmp_path / "leak.json").read_text() == ""
+
+
+@pytest.mark.asyncio
+async def test_date_only_is_local_midnight(monkeypatch):
+    import os
+    import time as _time
+    monkeypatch.setenv("TZ", "America/Denver")
+    _time.tzset()
+    try:
+        svc, cal = service()
+        _, data = unwrap(await svc.list_events("home", "2026-11-28", "2026-11-29"))
+        assert data["start"] == "2026-11-28T00:00:00-07:00"
+        assert cal.calls[-1][2] == "2026-11-28T00:00:00-07:00"
+    finally:
+        os.environ.pop("TZ", None)
+        _time.tzset()
+
+
+@pytest.mark.asyncio
+async def test_events_response_budget_and_truncated_flag():
+    big = "y" * 590
+    svc, cal = service([ev(i, description=big) for i in range(250)])
+    import dataclasses
+    svc.limits = dataclasses.replace(svc.limits, response_chars=20_000)
+    _, data = unwrap(await svc.list_events("home", "2026-11-28", "2026-11-29", max_results=250))
+    assert data["truncated"] is True and 0 < data["returned"] < 250
+    svc2, _ = service([ev(1)])
+    _, d2 = unwrap(await svc2.list_events("home", "2026-11-28", "2026-11-29"))
+    assert d2["truncated"] is False
+
+
+@pytest.mark.asyncio
+async def test_calendar_ids_shown_are_ids_accepted():
+    long_id = "a" * 200 + "@" + "b" * 116 + ".com"
+    svc, cal = service()
+    cal.cals = [{"id": long_id, "summary": "Long", "accessRole": "reader"}]
+    _, data = unwrap(await svc.list_calendars("home"))
+    assert data["calendars"][0]["id"] == long_id
+    await svc.list_events("home", "2026-11-28", "2026-11-29", calendar_id=long_id)
+
+
+def test_streamable_http_entry_point_takes_host_and_port():
+    import inspect
+    from mcp.server import MCPServer
+    params = inspect.signature(MCPServer.run_streamable_http_async).parameters
+    assert "host" in params and "port" in params
