@@ -67,7 +67,8 @@ class CalendarClient:
         params = {"timeMin": time_min, "timeMax": time_max, "singleEvents": "true", "orderBy": "startTime",
                   "maxResults": max_results}
         data = await self._get(f"/calendars/{quote(calendar_id, safe='')}/events", params)
-        # one page only: up to max_results + 1 are kept so the caller can tell more existed (it shows max_results)
+        # one page only; truncated says Google had more (a next page) than this answer carries
         items = data.get("items") or []
-        return items[:max_results] + (items[max_results:max_results + 1] if data.get("nextPageToken") or
-                                      len(items) > max_results else [])
+        out = CalendarList(items[:max_results])
+        out.truncated = bool(data.get("nextPageToken")) or len(items) > max_results
+        return out

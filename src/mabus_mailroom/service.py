@@ -413,8 +413,8 @@ class MultiGmail:
             })
         # one response stays within the same budget as the mail tools (limits.response_chars): later events are
         # dropped and the answer says so
-        truncated = len(items) > n
-        while events and len(json.dumps(events, ensure_ascii=False)) > self.limits.response_chars:
+        truncated = bool(getattr(items, "truncated", False)) or len(items) > n
+        while events and len(json.dumps(events, ensure_ascii=False, indent=1)) > self.limits.response_chars:
             events.pop()
             truncated = True
         data = {"account": acc.alias, "calendar_id": calendar_id, "start": t0.isoformat(), "end": t1.isoformat(),

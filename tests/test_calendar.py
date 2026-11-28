@@ -333,6 +333,42 @@ async def test_events_response_budget_and_truncated_flag():
 
 
 @pytest.mark.asyncio
+async def test_events_next_page_sets_truncated():
+    """GLM fix-round review: Google pages hold at most maxResults items; a nextPageToken means more existed."""
+    page = {"items": [ev(i) for i in range(50)], "nextPageToken": "tok"}
+
+    def handler(request):
+        return httpx.Response(200, json=page)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        async def tok(_force):
+            return "access"
+        got = await CalendarClient(http, tok).list_events("primary", "a", "b", 50)
+    assert len(got) == 50 and got.truncated is True
+    svc, cal = service()
+    from mabus_mailroom.calendar import CalendarList
+    more = CalendarList([ev(1)])
+    more.truncated = True
+
+    async def one_page(*a):
+        return more
+    cal.list_events = one_page
+    _, data = unwrap(await svc.list_events("home", "2026-11-28", "2026-11-29"))
+    assert data["truncated"] is True and data["returned"] == 1
+
+
+def test_export_credential_refuses_a_token_without_scopes(monkeypatch):
+    store = DictStore()
+    store.data["account:home"] = {"refresh_token": "1//" + "x"}
+    cfg = config_with(home=MODE_READONLY)
+    monkeypatch.setattr(Config, "load", classmethod(lambda cls, path=None: cfg))
+    monkeypatch.setattr(cli, "_open_store", lambda c, requested=None, args=None: store)
+    out = Pipe()
+    monkeypatch.setattr("sys.stdout", out.w)
+    assert cli.main(["export-credential", "home"]) == 1
+    assert out.value() == ""
+
+
+@pytest.mark.asyncio
 async def test_calendar_ids_shown_are_ids_accepted():
     long_id = "a" * 200 + "@" + "b" * 116 + ".com"
     svc, cal = service()

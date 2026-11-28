@@ -235,15 +235,16 @@ def cmd_serve(args) -> int:
 
 def cmd_export_credential(args) -> int:
     """Print ONE stored secret (the OAuth client, or one account's refresh token) as JSON on stdout, for a pipe into a
-    sealing tool (systemd-creds encrypt). Refused when stdout is a terminal, so it never lands on a screen."""
+    sealing tool (systemd-creds encrypt). Refused unless stdout is a pipe, so it never lands on a screen, in a file
+    or in the journal."""
     if sys.stdout.isatty():
         return _err("export-credential writes a secret: pipe it into the sealing tool, never to a terminal")
     try:
         mode = os.fstat(sys.stdout.fileno()).st_mode
     except (OSError, ValueError):
         mode = 0
-    if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
-        # a `> file` redirect would leave the secret in a file at the shell's umask
+    if not stat.S_ISFIFO(mode):
+        # a `> file` redirect would leave the secret in a file at the shell's umask; a socket may be journald
         return _err("export-credential writes a secret: pipe it into the sealing tool, never into a file")
     cfg = Config.load()
     if args.what == "client":
@@ -259,7 +260,9 @@ def cmd_export_credential(args) -> int:
     value = _open_store(cfg).get(key)
     if not value:
         return _err(f"nothing stored under {key}")
-    if args.what != "client" and SCOPE_COMPOSE in (value.get("scopes") or []):
+    if args.what != "client" and not isinstance(value.get("scopes"), list):
+        return _err(f"the stored token of {args.what!r} records no scopes; re-add the account read-only first")
+    if args.what != "client" and SCOPE_COMPOSE in value["scopes"]:
         return _err(f"the stored token of {args.what!r} carries the gmail.compose (draft and send) grant; a service "
                     f"copy is read-only, so re-add the account read-only first")
     sys.stdout.write(json.dumps(value, separators=(",", ":")))
