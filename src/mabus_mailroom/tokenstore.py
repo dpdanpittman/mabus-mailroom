@@ -435,6 +435,50 @@ def keyring_available() -> bool:
         return False
 
 
+# --------------------------------------------------------------------------- systemd credentials (read-only)
+
+
+class CredentialsDirStore:
+    """Read-only secrets from a systemd service's credentials folder ($CREDENTIALS_DIRECTORY, LoadCredentialEncrypted=).
+    One file per key: ``mailroom-client`` and ``mailroom-account-<alias>``, each the JSON value `export-credential`
+    printed. Writes are refused: a rotated refresh token cannot be saved here (the server keeps serving with the
+    one it has, see oauth.AccessTokenCache), and accounts are added with the CLI on the owner's side."""
+
+    name = "credentials"
+
+    def __init__(self, directory: str | None = None):
+        d = directory or os.environ.get("CREDENTIALS_DIRECTORY")
+        if not d:
+            raise StoreError("the credentials store needs $CREDENTIALS_DIRECTORY (a systemd service with LoadCredential)")
+        self.dir = Path(d)
+
+    @staticmethod
+    def file_name(key: str) -> str:
+        return "mailroom-" + key.replace(":", "-")
+
+    def get(self, key: str) -> dict | None:
+        path = self.dir / self.file_name(key)
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise StoreError(f"cannot read credential {path.name}: {exc.strerror}") from None
+        try:
+            value = json.loads(data)
+        except ValueError:
+            raise StoreError(f"credential {path.name} is not JSON") from None
+        if not isinstance(value, dict):
+            raise StoreError(f"credential {path.name} is not a JSON object")
+        return value
+
+    def set(self, key: str, value: dict) -> None:
+        raise StoreError("the credentials store is read-only")
+
+    def delete(self, key: str) -> None:
+        raise StoreError("the credentials store is read-only")
+
+
 def open_store(kind: str, command_settings: dict | None = None) -> TokenStore:
     if kind == "keyring":
         return KeyringStore()
@@ -442,7 +486,9 @@ def open_store(kind: str, command_settings: dict | None = None) -> TokenStore:
         return EncryptedFileStore()
     if kind == "command":
         return CommandStore(command_settings or {})
-    raise StoreError(f"unknown store {kind!r} (use 'keyring', 'file' or 'command')")
+    if kind == "credentials":
+        return CredentialsDirStore()
+    raise StoreError(f"unknown store {kind!r} (use 'keyring', 'file', 'command' or 'credentials')")
 
 
 def resolve_store_kind(requested: str | None, configured: str) -> str:

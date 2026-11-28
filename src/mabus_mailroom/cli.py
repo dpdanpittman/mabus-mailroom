@@ -14,7 +14,8 @@ from pathlib import Path
 import httpx
 
 from . import __version__
-from .config import MODE_DRAFTS, MODE_READONLY, MODE_SCOPES, MODE_SEND, SCOPE_COMPOSE, SCOPE_READONLY, Account, Config, ConfigError, validate_alias
+from .config import (KNOWN_SCOPES, MODE_DRAFTS, MODE_READONLY, MODE_SCOPES, MODE_SEND, SCOPE_CALENDAR_READONLY, SCOPE_COMPOSE,
+                     SCOPE_READONLY, Account, Config, ConfigError, validate_alias)
 from .gmail import GmailClient
 from .oauth import (OAuthClient, OAuthError, build_auth_url, exchange_code, make_pkce_pair, revoke_token,
                     wait_for_redirect)
@@ -80,7 +81,7 @@ def cmd_add(args) -> int:
         return _err("no OAuth client yet: pass --client-file path/to/client_secret.json (a Desktop app client)")
 
     mode = MODE_SEND if args.send else MODE_DRAFTS if args.drafts else MODE_READONLY
-    scopes = MODE_SCOPES[mode]
+    scopes = list(MODE_SCOPES[mode]) + ([SCOPE_CALENDAR_READONLY] if args.calendar else [])
     verifier, challenge = make_pkce_pair()
     state = secrets.token_urlsafe(24)
 
@@ -109,6 +110,9 @@ def cmd_add(args) -> int:
             if mode != MODE_READONLY and SCOPE_COMPOSE not in granted:
                 print("The compose permission was not granted; saving this account as read-only.", file=sys.stderr)
                 final_mode = MODE_READONLY
+            if args.calendar and SCOPE_CALENDAR_READONLY not in granted:
+                print("The calendar permission was not granted; saving this account without calendar access.",
+                      file=sys.stderr)
             access = tokens["access_token"]
 
             async def fixed(_force: bool) -> str:
@@ -121,12 +125,9 @@ def cmd_add(args) -> int:
                     print(f"Note: {email} is also configured as '{other.alias}'.", file=sys.stderr)
             # No revoke of a previous token here: Google revokes the whole grant for this
             # user and project, which would also kill the token we just received.
-            store.set(account_key(alias), {
-                "refresh_token": tokens["refresh_token"],
-                "scopes": sorted(granted & {SCOPE_READONLY, SCOPE_COMPOSE}),
-            })
-            cfg.accounts[alias] = Account(alias=alias, email=email, mode=final_mode,
-                                          scopes=sorted(granted & {SCOPE_READONLY, SCOPE_COMPOSE}))
+            kept = sorted(granted & KNOWN_SCOPES)
+            store.set(account_key(alias), {"refresh_token": tokens["refresh_token"], "scopes": kept})
+            cfg.accounts[alias] = Account(alias=alias, email=email, mode=final_mode, scopes=kept)
             cfg.save()
             print(f"Added '{alias}' = {email} ({final_mode}). Tokens are in the {store.name} store.")
             return 0
@@ -147,7 +148,7 @@ def cmd_list(args) -> int:
         return 0
     print(f"store: {cfg.store}   config: {cfg.path}")
     for a in sorted(cfg.accounts.values(), key=lambda a: a.alias):
-        print(f"  {a.alias:<16} {a.email:<40} {a.mode}")
+        print(f"  {a.alias:<16} {a.email:<40} {a.mode}{' +calendar' if a.can_calendar else ''}")
     return 0
 
 
@@ -186,8 +187,26 @@ def cmd_remove(args) -> int:
 # ----------------------------------------------------------------------------- serve
 
 
+LOOPBACK_HOSTS = ("127.0.0.1", "::1")
+
+
+def parse_http_listen(value: str) -> tuple[str, int]:
+    """--http HOST:PORT, loopback only: the HTTP transport has no client authentication of its own, so it is meant to
+    sit behind something that does (a gateway on the same machine)."""
+    host, sep, port = value.rpartition(":")
+    host = host.strip("[]")
+    if not sep or host not in LOOPBACK_HOSTS or not port.isdigit() or not 1 <= int(port) <= 65535:
+        raise ConfigError("--http takes 127.0.0.1:PORT or [::1]:PORT (loopback only)")
+    return host, int(port)
+
+
 def cmd_serve(args) -> int:
     from .server import build_server, build_service
+
+    listen = parse_http_listen(args.http) if args.http else None
+    if listen and args.no_confirm_send:
+        return _err("--http serves read-only; --no-confirm-send does not apply")
+    read_only = args.read_only or listen is not None
 
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="mabus-mailroom %(levelname)s %(message)s")
     cfg = Config.load()
@@ -199,10 +218,53 @@ def cmd_serve(args) -> int:
                 from .service import MultiGmail
                 service = MultiGmail(cfg, {}, read_only=True)
             else:
-                service = build_service(cfg, store, http, read_only=args.read_only)
-            await build_server(service, confirm_send=not args.no_confirm_send).run_stdio_async()
+                service = build_service(cfg, store, http, read_only=read_only)
+            server = build_server(service, confirm_send=not args.no_confirm_send)
+            if listen:
+                await server.run_streamable_http_async(host=listen[0], port=listen[1])
+            else:
+                await server.run_stdio_async()
 
     asyncio.run(main())
+    return 0
+
+
+# ----------------------------------------------------------------------------- service copies
+
+def cmd_export_credential(args) -> int:
+    """Print ONE stored secret (the OAuth client, or one account's refresh token) as JSON on stdout, for a pipe into a
+    sealing tool (systemd-creds encrypt). Refused when stdout is a terminal, so it never lands on a screen."""
+    if sys.stdout.isatty():
+        return _err("export-credential writes a secret: pipe it into the sealing tool, never to a terminal")
+    cfg = Config.load()
+    if args.what == "client":
+        key = CLIENT_KEY
+    else:
+        alias = validate_alias(args.what)
+        if alias not in cfg.accounts:
+            return _err(f"no account {alias!r}")
+        key = account_key(alias)
+    value = _open_store(cfg).get(key)
+    if not value:
+        return _err(f"nothing stored under {key}")
+    sys.stdout.write(json.dumps(value, separators=(",", ":")))
+    sys.stdout.flush()
+    return 0
+
+
+def cmd_service_config(args) -> int:
+    """Print the non-secret config for a read-only service copy: the named accounts, mode readonly, their granted
+    read scopes, store 'credentials' (secrets come from systemd credentials, never from this file)."""
+    cfg = Config.load()
+    out = {"version": 1, "store": "credentials", "accounts": {}}
+    for alias in args.aliases.split(","):
+        alias = validate_alias(alias.strip())
+        acc = cfg.accounts.get(alias)
+        if acc is None:
+            return _err(f"no account {alias!r}")
+        out["accounts"][alias] = {"email": acc.email, "mode": MODE_READONLY,
+                                  "scopes": sorted(set(acc.scopes) & {SCOPE_READONLY, SCOPE_CALENDAR_READONLY})}
+    print(json.dumps(out, indent=2))
     return 0
 
 
@@ -219,6 +281,8 @@ def build_parser() -> argparse.ArgumentParser:
     m = a.add_mutually_exclusive_group()
     m.add_argument("--drafts", action="store_true", help="also allow creating drafts (gmail.compose); default is read-only")
     m.add_argument("--send", action="store_true", help="allow drafts AND sending real email (gmail.compose)")
+    a.add_argument("--calendar", action="store_true",
+                   help="also allow READING Google Calendar (calendar.readonly); independent of the mail mode")
     a.add_argument("--client-file", help="Desktop-app OAuth client JSON from Google Cloud (needed the first time)")
     a.add_argument("--store", choices=["auto", "keyring", "file", "command"], default=None,
                    help="where tokens live (first run only): OS keychain, encrypted file, or a password manager CLI")
@@ -249,7 +313,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--read-only", action="store_true", help="disable drafts and sending for every account")
     s.add_argument("--no-confirm-send", action="store_true",
                    help="do not ask the human (MCP elicitation) before each send; rely on the client's own approval")
+    s.add_argument("--http", metavar="127.0.0.1:PORT",
+                   help="serve MCP over streamable HTTP on a loopback address instead of stdio (always read-only)")
     s.set_defaults(func=cmd_serve)
+
+    e = sub.add_parser("export-credential", help="print one stored secret as JSON into a pipe (for sealing)")
+    e.add_argument("what", help="'client' or an account alias")
+    e.set_defaults(func=cmd_export_credential)
+
+    sc = sub.add_parser("service-config", help="print the non-secret config of a read-only service copy")
+    sc.add_argument("--aliases", required=True, help="comma-separated account aliases")
+    sc.set_defaults(func=cmd_service_config)
     return p
 
 

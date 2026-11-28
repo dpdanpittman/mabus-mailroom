@@ -16,6 +16,10 @@ from pathlib import Path
 
 SCOPE_READONLY = "https://www.googleapis.com/auth/gmail.readonly"
 SCOPE_COMPOSE = "https://www.googleapis.com/auth/gmail.compose"
+# Optional, per account (`add <alias> --calendar`): read-only Google Calendar (calendarList.list, events.list).
+# Independent of the mail mode; it never allows a calendar write.
+SCOPE_CALENDAR_READONLY = "https://www.googleapis.com/auth/calendar.readonly"
+KNOWN_SCOPES = frozenset({SCOPE_READONLY, SCOPE_COMPOSE, SCOPE_CALENDAR_READONLY})
 
 MODE_READONLY = "readonly"
 MODE_DRAFTS = "drafts"
@@ -104,6 +108,10 @@ class Account:
     @property
     def can_send(self) -> bool:
         return self.mode == MODE_SEND and SCOPE_COMPOSE in self.scopes
+
+    @property
+    def can_calendar(self) -> bool:
+        return SCOPE_CALENDAR_READONLY in self.scopes
 
 
 @dataclass

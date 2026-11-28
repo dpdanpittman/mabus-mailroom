@@ -65,6 +65,11 @@ for a survey with sources. Mabus Mailroom is built around a narrower, safer defa
 That is why the drafts and send modes get the same token, and Mabus Mailroom itself
 enforces the difference between them (see Security model).
 
+**Calendar (optional, read-only).** `add <alias> --calendar` also asks for
+`calendar.readonly`, with any mode. It allows `calendarList.list` and `events.list`
+and nothing that changes a calendar. An account without it gets a clear refusal from
+the calendar tools, and Mabus Mailroom never calls the Calendar API for it.
+
 ## Tools
 
 | Tool             | What it does                                                                                             | Account argument       |
@@ -78,10 +83,13 @@ enforces the difference between them (see Security model).
 | `create_draft`   | Saves a draft (optionally as a reply in a thread)                                                        | drafts or send account |
 | `send_message`   | **Sends a real email**, after the human confirms                                                         | send account           |
 | `send_draft`     | **Sends an existing draft**, after the human confirms                                                    | send account           |
+| `list_calendars` | The account's calendars: id, name, primary, access role, time zone                                       | calendar account       |
+| `list_events`    | Events between two times (at most 62 days, at most 250), recurring events expanded, untrusted envelope   | calendar account       |
 
 `create_draft` is listed only when some account can draft. `send_message` and
 `send_draft` are listed only when some account is in send mode. All three are hidden
-under `serve --read-only`. Every call checks the account's mode again, whatever the tool
+under `serve --read-only`. `list_calendars` and `list_events` are listed only when some
+account granted `--calendar`. Every call checks the account's mode again, whatever the tool
 list says.
 
 ## Setup
@@ -92,14 +100,16 @@ You need Python 3.10+ and about 10 minutes for the Google Cloud part, which you 
 
 1. Go to the [Google Cloud console](https://console.cloud.google.com/) and create a
    project, for example `mabus-mailroom`.
-2. **Enable the Gmail API**: APIs & Services > Library > "Gmail API" > Enable.
+2. **Enable the Gmail API**: APIs & Services > Library > "Gmail API" > Enable. For
+   `--calendar`, enable the **Google Calendar API** the same way.
 3. **Set up the OAuth consent screen** (Google Auth Platform > Branding / Audience):
    - User type **External** for a personal @gmail.com account. Choose **Internal** if all
      your accounts are in one Google Workspace organization.
    - With External and "Testing" status, add every address you will connect as a
      **test user** (Audience > Test users).
    - Data access / scopes: add `.../auth/gmail.readonly`, and `.../auth/gmail.compose`
-     if you want drafts or sending.
+     if you want drafts or sending, and `.../auth/calendar.readonly` for `--calendar`
+     (a sensitive scope, not a restricted one).
 4. **Create the client**: Clients > Create client > Application type **Desktop app**.
    Download the JSON file (`client_secret_....json`).
 
@@ -241,6 +251,22 @@ claude mcp add --transport stdio --scope user mabus-mailroom \
 If you use the encrypted-file store, add
 `"MABUS_MAILROOM_PASSPHRASE_CMD": "pass show mabus-mailroom"`, or a similar command for your
 password manager, to `env`.
+
+## A read-only service copy (HTTP on loopback)
+
+For a machine where something other than your own MCP client should read mail or the
+calendar (for example a gateway that serves scheduled jobs), run a separate copy:
+
+- `mabus-mailroom service-config --aliases home,work` prints its config: those accounts,
+  mode readonly, read scopes only, store `credentials`. No secret is in it.
+- `mabus-mailroom export-credential client` and `export-credential <alias>` print one
+  stored secret as JSON into a pipe, for a sealing tool such as `systemd-creds encrypt`.
+  They refuse to print to a terminal.
+- The copy reads its secrets from `$CREDENTIALS_DIRECTORY` (systemd `LoadCredential=`
+  files `mailroom-client` and `mailroom-account-<alias>`). That store is read-only.
+- `mabus-mailroom serve --http 127.0.0.1:PORT` serves streamable HTTP on a loopback
+  address only, always read-only: no draft or send tool is registered. It has no client
+  authentication of its own, so put it behind something that has.
 
 ## Sending, and the confirmation step
 

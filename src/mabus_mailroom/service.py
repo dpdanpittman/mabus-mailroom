@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import re
+import datetime as _dt
 import time
 from email.message import EmailMessage
 from email.utils import getaddresses
@@ -52,6 +53,40 @@ def _check_id(value: str, what: str) -> str:
     return value
 
 
+class CalendarLike(Protocol):
+    async def list_calendars(self) -> list[dict]: ...
+    async def list_events(self, calendar_id: str, time_min: str, time_max: str, max_results: int) -> list[dict]: ...
+
+
+# "primary" or a calendar id as Google returns them (an address, or a group/import id ending in a Google domain)
+_CAL_ID_RE = re.compile(r"^(primary|[A-Za-z0-9._%+#-]{1,200}@[A-Za-z0-9.-]{1,120})$")
+MAX_EVENT_DAYS = 62
+MAX_EVENTS = 250
+EVENT_DESCRIPTION_CHARS = 600
+
+
+def _parse_when(value: str, what: str) -> _dt.datetime:
+    """YYYY-MM-DD (midnight UTC) or an RFC 3339 time with an offset or Z."""
+    if not isinstance(value, str) or len(value) > 40:
+        raise ToolError(f"{what} must be YYYY-MM-DD or an RFC 3339 time such as 2026-11-28T00:00:00-07:00")
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            return _dt.datetime.fromisoformat(value).replace(tzinfo=_dt.timezone.utc)
+        t = _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise ToolError(f"{what} must be YYYY-MM-DD or an RFC 3339 time such as 2026-11-28T00:00:00-07:00") from None
+    if t.tzinfo is None:
+        raise ToolError(f"{what} needs a time-zone offset (or Z)")
+    return t
+
+
+def _when(v: dict | None) -> dict:
+    v = v or {}
+    if "date" in v:
+        return {"date": cap_field(v.get("date"), 40)}
+    return {"date_time": cap_field(v.get("dateTime"), 40), **({"time_zone": cap_field(v["timeZone"], 64)} if v.get("timeZone") else {})}
+
+
 class RateLimiter:
     """Sliding one-minute window over tool calls (MCP spec: servers rate-limit tools)."""
 
@@ -70,8 +105,9 @@ class RateLimiter:
 class MultiGmail:
     def __init__(self, config: Config, clients: dict[str, GmailLike], limits: Limits = DEFAULT_LIMITS,
                  concurrency: int = 8, rate_limiter: RateLimiter | None = None, read_only: bool = False,
-                 unavailable: dict[str, str] | None = None):
+                 unavailable: dict[str, str] | None = None, calendars: dict[str, CalendarLike] | None = None):
         self.config = config
+        self.calendars = calendars or {}
         self.unavailable = unavailable or {}
         self.clients = clients
         self.limits = limits
@@ -322,6 +358,58 @@ class MultiGmail:
                 f"Message id {sent.get('id')}.")
 
     # ------------------------------------------------------------ attachments
+
+    # ------------------------------------------------------------ calendar (read-only, calendar.readonly)
+
+    def calendar_account(self, alias: str) -> Account:
+        acc = self.account(alias)
+        if not acc.can_calendar or acc.alias not in self.calendars:
+            raise ToolError(f"account {alias!r} has no calendar permission; the owner re-runs "
+                            f"`mabus-mailroom add {alias} --calendar` (adds the read-only calendar.readonly scope)")
+        return acc
+
+    async def list_calendars(self, account: str) -> str:
+        self._rate.check()
+        acc = self.calendar_account(account)
+        items = await self._call(self.calendars[acc.alias].list_calendars())
+        cals = [{"id": cap_field(c.get("id"), 256), "summary": cap_field(c.get("summary"), self.limits.subject_chars),
+                 "primary": bool(c.get("primary")), "access_role": cap_field(c.get("accessRole"), 32),
+                 "time_zone": cap_field(c.get("timeZone"), 64)} for c in items]
+        return wrap_untrusted("calendars", {"account": acc.alias, "calendars": cals})
+
+    async def list_events(self, account: str, start: str, end: str, calendar_id: str = "primary",
+                          max_results: int = 50) -> str:
+        self._rate.check()
+        acc = self.calendar_account(account)
+        if not isinstance(calendar_id, str) or not _CAL_ID_RE.fullmatch(calendar_id):
+            raise ToolError("calendar_id must be 'primary' or an id from list_calendars")
+        t0, t1 = _parse_when(start, "start"), _parse_when(end, "end")
+        if t1 <= t0:
+            raise ToolError("end must be after start")
+        if t1 - t0 > _dt.timedelta(days=MAX_EVENT_DAYS):
+            raise ToolError(f"at most {MAX_EVENT_DAYS} days per call")
+        n = max(1, min(int(max_results), MAX_EVENTS))
+        items = await self._call(self.calendars[acc.alias].list_events(
+            calendar_id, t0.isoformat(), t1.isoformat(), n))
+        events = []
+        for e in items[:n]:
+            if e.get("status") == "cancelled":
+                continue
+            events.append({
+                "id": cap_field(e.get("id"), 128),
+                "summary": cap_field(e.get("summary"), self.limits.subject_chars),
+                "start": _when(e.get("start")), "end": _when(e.get("end")),
+                "all_day": "date" in (e.get("start") or {}),
+                "location": cap_field(e.get("location"), self.limits.header_chars),
+                "description": cap_field(e.get("description"), EVENT_DESCRIPTION_CHARS),
+                "status": cap_field(e.get("status"), 16),
+                "organizer": cap_field((e.get("organizer") or {}).get("email"), 200),
+                "attendees": len(e.get("attendees") or []),
+                "transparency": cap_field(e.get("transparency"), 16),
+            })
+        data = {"account": acc.alias, "calendar_id": calendar_id, "start": t0.isoformat(), "end": t1.isoformat(),
+                "returned": len(events), "events": events}
+        return wrap_untrusted("events", data)
 
     async def get_attachment(self, account: str, message_id: str, part_id: str) -> str:
         self._rate.check()
