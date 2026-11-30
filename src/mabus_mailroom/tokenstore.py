@@ -335,9 +335,41 @@ class CommandStore:
         getattr(self, f"_delete_{self.preset.replace('-', '_')}")(self.item_name(key))
 
     # ---------------------------------------------------------------- Proton Pass (pass-cli)
+    # Proton Pass keeps a trashed item, title and all, until the trash is emptied, and a lookup by
+    # "--item-title" also sees trashed items. After the first replace there is a trashed copy with the
+    # same title, so reads and trashes by title fail or hit the wrong copy. Every read and trash
+    # therefore looks up the live item's id first and acts on "--item-id".
+
+    def _proton_live_ids(self, item) -> list[str]:
+        _, out, _ = self._run(["pass-cli", "item", "list", "--vault-name", self.vault, "--filter-state", "active",
+                               "--output", "json"], what=f"list vault {self.vault!r}")
+        try:
+            data = json.loads(out or b"{}")
+            entries = data.get("items") if isinstance(data, dict) else data
+        except ValueError:
+            raise StoreError("pass-cli returned unexpected output for the item list") from None
+        ids = []
+        for entry in entries or []:
+            if not isinstance(entry, dict):
+                continue
+            content = entry.get("content") if isinstance(entry.get("content"), dict) else {}
+            title = entry.get("title", content.get("title"))
+            state = str(entry.get("state", "active")).lower()
+            if title != item or state not in ("active", "1"):
+                continue
+            item_id = entry.get("id") or entry.get("item_id")
+            if not item_id or not isinstance(item_id, str):
+                raise StoreError(f"pass-cli listed {item!r} without an item id")
+            ids.append(item_id)
+        return ids
 
     def _get_proton_pass(self, item):
-        rc, out, err = self._run(["pass-cli", "item", "view", "--vault-name", self.vault, "--item-title", item,
+        ids = self._proton_live_ids(item)
+        if not ids:
+            return None
+        if len(ids) > 1:
+            raise StoreError(f"more than one live Proton Pass item is named {item!r}; trash the extras")
+        rc, out, err = self._run(["pass-cli", "item", "view", "--vault-name", self.vault, "--item-id", ids[0],
                                   "--field", "note"], what=f"read {item!r}")
         return None if self._not_found(rc, err) else out.decode("utf-8").strip()
 
@@ -349,8 +381,10 @@ class CommandStore:
                   stdin=template, secret=secret, what=f"save {item!r}")
 
     def _delete_proton_pass(self, item):
-        self._run(["pass-cli", "item", "trash", "--vault-name", self.vault, "--item-title", item],
-                  what=f"trash {item!r}")
+        # every live copy goes, so a replace always leaves exactly one live item
+        for item_id in self._proton_live_ids(item):
+            self._run(["pass-cli", "item", "trash", "--vault-name", self.vault, "--item-id", item_id],
+                      what=f"trash {item!r}")
 
     # ---------------------------------------------------------------- 1Password (op)
 

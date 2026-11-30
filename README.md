@@ -196,7 +196,7 @@ carries vault and item names only:
 
 | Preset        | Read                                                                     | Write                                                                                                 | Delete                       |
 | ------------- | ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- | ---------------------------- |
-| `proton-pass` | `pass-cli item view --vault-name V --item-title T --field note`          | trash the old item, then `pass-cli item create note --vault-name V --from-template -` (JSON on stdin) | `pass-cli item trash ...`    |
+| `proton-pass` | `pass-cli item list --vault-name V --filter-state active --output json` for the live item's ID, then `pass-cli item view --vault-name V --item-id ID --field note` | trash the old item, then `pass-cli item create note --vault-name V --from-template -` (JSON on stdin) | `pass-cli item trash --vault-name V --item-id ID` |
 | `1password`   | `op item get T --vault V --fields label=password --reveal --format json` | delete the old item, then `op item create --vault V -` (JSON template on stdin)                       | `op item delete T --vault V` |
 | `bitwarden`   | `bw list items --search T`, exact name match, `notes`                    | `bw create item` / `bw edit item ID` (base64 JSON on stdin)                                           | `bw delete item ID`          |
 
@@ -215,6 +215,8 @@ other processes on your machine"), and [Bitwarden CLI](https://bitwarden.com/hel
 - **Old versions:** "write" replaces the item. Proton Pass and Bitwarden move the old
   item to trash, and 1Password to Recently Deleted. Empty those if you want old tokens
   gone. Removed accounts are revoked at Google anyway.
+  Proton Pass keeps a trashed item's title, so Mabus Mailroom never looks an item up by
+  title: it finds the live (not trashed) item's ID and reads or trashes by ID.
 - `--store-env` takes non-secret settings only. Names that look like secrets
   (`*TOKEN*`, `*SESSION*`, ...) are refused, so keep those in your shell environment.
 

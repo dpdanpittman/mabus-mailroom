@@ -24,6 +24,7 @@ class FakeVault:
         self.locked = locked
         self.items: dict[str, str] = {}
         self.bw: dict[str, dict] = {}
+        self.pp: list[dict] = []
         self.log: list[tuple[list, bytes | None, dict]] = []
 
     def __call__(self, argv, stdin, env):
@@ -32,23 +33,59 @@ class FakeVault:
             return 1, b"", b"Error: vault is locked, please unlock (session expired)"
         return getattr(self, self.preset.replace("-", "_"))(argv, stdin)
 
-    def proton_pass(self, argv, stdin):
-        if argv[1:3] == ["item", "view"]:
+    # Proton Pass keeps a trashed item, with its title, until the trash is emptied. A lookup by title sees
+    # trashed items too, so once a trashed copy exists, "--item-title" no longer names one item.
+    PP_LIST_SHAPE = "flat"   # "flat": id/title/state at the top; "nested": title under content
+
+    def _pp_lookup(self, argv):
+        if "--item-id" in argv:
+            item_id = argv[argv.index("--item-id") + 1]
+            found = [i for i in self.pp if i["id"] == item_id]
+        else:
             title = argv[argv.index("--item-title") + 1]
-            if title not in self.items:
-                return 1, b"", b"Error: item not found"
-            return 0, (self.items[title] + "\n").encode(), b""
+            found = [i for i in self.pp if i["title"] == title]
+            if len(found) > 1:
+                return None, (1, b"", b"Error: more than one item matches that title")
+        if not found:
+            return None, (1, b"", b"Error: item not found")
+        return found[0], None
+
+    def _pp_list_entry(self, i):
+        if self.PP_LIST_SHAPE == "nested":
+            return {"id": i["id"], "share_id": "share1", "state": i["state"].capitalize(),
+                    "content": {"title": i["title"], "note": "", "content": {"Note": None}}}
+        return {"id": i["id"], "share_id": "share1", "title": i["title"], "state": i["state"]}
+
+    def proton_pass(self, argv, stdin):
+        if argv[1:3] == ["item", "list"]:
+            assert "--show-secrets" not in argv  # not allowed with agent sessions, and not needed
+            assert argv[argv.index("--output") + 1] == "json"
+            want = argv[argv.index("--filter-state") + 1] if "--filter-state" in argv else None
+            items = [self._pp_list_entry(i) for i in self.pp if want in (None, i["state"])]
+            return 0, json.dumps({"items": items}).encode(), b""
+        if argv[1:3] == ["item", "view"]:
+            item, err = self._pp_lookup(argv)
+            if err:
+                return err
+            return 0, (item["note"] + "\n").encode(), b""
         if argv[1:4] == ["item", "create", "note"]:
             assert argv[-2:] == ["--from-template", "-"]
             tpl = json.loads(stdin)
-            self.items[tpl["title"]] = tpl["note"]
+            self.pp.append({"id": f"pp{len(self.pp) + 1}", "title": tpl["title"], "note": tpl["note"],
+                            "state": "active"})
             return 0, b"created", b""
         if argv[1:3] == ["item", "trash"]:
-            title = argv[argv.index("--item-title") + 1]
-            if self.items.pop(title, None) is None:
-                return 1, b"", b"Error: item not found"
+            item, err = self._pp_lookup(argv)
+            if err:
+                return err
+            if item["state"] == "trashed":
+                return 1, b"", b"Error: item is already in the trash"
+            item["state"] = "trashed"
             return 0, b"", b""
         raise AssertionError(argv)
+
+    def pp_live(self, title):
+        return [i for i in self.pp if i["title"] == title and i["state"] == "active"]
 
     def _1password(self, argv, stdin):
         if argv[1:3] == ["item", "get"]:
@@ -114,6 +151,46 @@ def test_roundtrip_secret_only_on_stdin(preset):
     store.delete(account_key("work"))
     assert store.get(account_key("work")) is None
     store.delete(account_key("work"))  # deleting twice is fine
+
+
+@pytest.mark.parametrize("shape", ["flat", "nested"])
+def test_proton_pass_replace_works_while_trashed_copies_exist(shape, monkeypatch):
+    """2026-11-28: after the first replace, a trashed copy with the same title made reads and trashes by
+    title fail. Reads and trashes now go by the live item's id."""
+    monkeypatch.setattr(FakeVault, "PP_LIST_SHAPE", shape)
+    vault = FakeVault("proton-pass")
+    store = CommandStore({"preset": "proton-pass", "vault": "mabus-mailroom"}, runner=vault)
+    title = store.item_name(account_key("work"))
+    for n in range(4):   # a refresh-token rotation replaces the item each time
+        store.set(account_key("work"), {"refresh_token": f"rt-{n}", "scopes": []})
+        assert store.get(account_key("work")) == {"refresh_token": f"rt-{n}", "scopes": []}
+    assert len(vault.pp_live(title)) == 1
+    assert sum(1 for i in vault.pp if i["title"] == title and i["state"] == "trashed") == 3
+    assert all("--item-title" not in argv for argv, _s, _e in vault.log)
+    store.delete(account_key("work"))
+    assert store.get(account_key("work")) is None and vault.pp_live(title) == []
+    store.delete(account_key("work"))   # only trashed copies left: nothing to do, no error
+
+
+def test_proton_pass_two_live_items_refuse_read_and_replace_leaves_one():
+    vault = FakeVault("proton-pass")
+    store = CommandStore({"preset": "proton-pass", "vault": "mabus-mailroom"}, runner=vault)
+    title = store.item_name(account_key("work"))
+    vault.pp += [{"id": "a", "title": title, "note": '{"refresh_token": "x"}', "state": "active"},
+                 {"id": "b", "title": title, "note": '{"refresh_token": "y"}', "state": "active"}]
+    with pytest.raises(StoreError, match="more than one live"):
+        store.get(account_key("work"))
+    store.set(account_key("work"), SECRET)
+    assert [i["note"] for i in vault.pp_live(title)] == [json.dumps(SECRET, separators=(",", ":"))]
+    assert store.get(account_key("work")) == SECRET
+
+
+def test_proton_pass_unreadable_list_is_a_clean_error():
+    def runner(argv, stdin, env):
+        return 0, b"not json", b""
+    store = CommandStore({"preset": "proton-pass"}, runner=runner)
+    with pytest.raises(StoreError, match="unexpected output"):
+        store.get(account_key("work"))
 
 
 def test_bitwarden_exact_name_match_and_duplicates():
