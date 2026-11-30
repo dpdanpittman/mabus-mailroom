@@ -2,7 +2,8 @@
 
 Mabus Mailroom is a program you run on your own computer. It lets an AI agent that you
 run (an MCP client such as Claude Code or Claude Desktop) read, and only if you opt in,
-draft or send mail in Gmail accounts that you connect.
+draft or send mail in Gmail accounts that you connect. For the accounts where you also
+allow it, it can read (never change) your Google Calendar.
 
 ## There is no service
 
@@ -14,8 +15,9 @@ draft or send mail in Gmail accounts that you connect.
 ## Who it talks to
 
 - Mabus Mailroom itself connects only to Google: the Gmail API
-  (`gmail.googleapis.com`) and Google's OAuth endpoints (`accounts.google.com`,
-  `oauth2.googleapis.com`).
+  (`gmail.googleapis.com`), the Google Calendar API (`www.googleapis.com/calendar/v3`,
+  only for accounts where you allowed calendar access) and Google's OAuth endpoints
+  (`accounts.google.com`, `oauth2.googleapis.com`).
 - It uses your own Google Cloud OAuth client. The project ships no client ID.
 - During sign-in, Google redirects your browser to a one-time listener on
   `127.0.0.1` on your own machine.
@@ -23,15 +25,46 @@ draft or send mail in Gmail accounts that you connect.
   manager's command-line tool on your machine. That tool works under its own privacy
   terms.
 
+## What it asks Google for (OAuth scopes)
+
+Each account grants only the scopes you choose when you add it:
+
+- `https://www.googleapis.com/auth/gmail.readonly`: always. Search and read mail,
+  labels and attachments.
+- `https://www.googleapis.com/auth/gmail.compose`: only for an account you add in
+  drafts or send mode. Save drafts and send mail. Read-only accounts never ask for it.
+- `https://www.googleapis.com/auth/calendar.readonly`: only for an account you add with
+  `--calendar`. Read your calendars and events. It cannot create, change or delete
+  anything in a calendar.
+
+## Google Calendar (optional, read-only)
+
+- Calendar access is off unless you add an account with `--calendar`. For any other
+  account, Mabus Mailroom never calls the Calendar API.
+- It makes two read calls and no others: the list of your calendars
+  (`calendarList.list`) and the events in one calendar between two times
+  (`events.list`). The program has no code that writes to a calendar.
+- From the calendar list it passes on, per calendar: its id, name, whether it is your
+  primary calendar, your access role and its time zone.
+- From the events (at most 62 days and at most 250 events per request) it passes on,
+  per event: its id, title, start and end, whether it is all-day, location, the first 600
+  characters of the description, status, the organizer's email address, the number of
+  attendees (not their names or addresses) and whether it shows you as busy or free.
+  Cancelled events are left out.
+- Calendar data is not stored. It is read on request, held in memory only while the
+  answer is built, and handed only to the MCP client you run, the same as email.
+
 ## What is stored, and where
 
 - Your OAuth tokens and your OAuth client are kept in the store you choose: your
   operating system's keychain, a file encrypted with AES-256-GCM under your passphrase,
-  or your password manager. They are never written in plain text.
-- A small settings file (account aliases, email addresses, modes, and password-manager
-  settings) is kept on your machine in `~/.config/mabus-mailroom` (or `%APPDATA%\mabus-mailroom`,
+  or your password manager. They are never written in plain text. A read-only service
+  copy, if you run one, reads them from systemd credentials that you sealed yourself.
+- A small settings file (account aliases, email addresses, modes, granted scopes, and
+  password-manager settings) is kept on your machine in `~/.config/mabus-mailroom` (or `%APPDATA%\mabus-mailroom`,
   or `MABUS_MAILROOM_HOME`), readable only by your user.
-- Email content is processed on your machine and handed only to the MCP client you run.
+- Email and calendar content is processed on your machine and handed only to the MCP
+  client you run.
   Attachments are read as text in memory and never saved to disk. What your MCP client
   or AI provider does with that content is covered by their own terms.
 
@@ -42,16 +75,16 @@ Mabus Mailroom's use of information received from Google APIs follows the
 including the Limited Use requirements. In plain words:
 
 - Data from Google APIs is used only to provide the features you use: searching and
-  reading your mail, and saving drafts or sending mail in the accounts where you turned
-  that on.
+  reading your mail, saving drafts or sending mail in the accounts where you turned
+  that on, and reading your calendar in the accounts where you allowed that.
 - It is not transferred to anyone, except to the MCP client you run, at your request.
 - It is not used for advertising, and it is not sold.
 - No human reads it. The author never has access to it.
 
 ## How to revoke access
 
-- Run `mabus-mailroom remove <alias>`. This revokes the grant at Google and deletes the
-  stored tokens for that account. (If two aliases point to the same address, it deletes
+- Run `mabus-mailroom remove <alias>`. This revokes the grant at Google, including
+  calendar access if you gave it, and deletes the stored tokens for that account. (If two aliases point to the same address, it deletes
   the tokens but does not revoke, so the other alias keeps working.)
 - At any time, you can also remove access in your Google Account: Security >
   Third-party apps and services (https://myaccount.google.com/connections), then
@@ -67,4 +100,4 @@ The same text is published at https://mabus.ai/mabus-mailroom/privacy.
 Questions about this policy or about Mabus Mailroom: open an issue at
 https://github.com/dpdanpittman/mabus-mailroom/issues.
 
-Last updated 2026-11-23.
+Last updated 2026-11-29.
