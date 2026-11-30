@@ -396,7 +396,7 @@ could still try to talk the agent into sending something. The real limits are:
 **Rate limiting.** At most 120 tool calls per minute and 8 concurrent Gmail requests per
 server.
 
-## Limits (v0.2)
+## Limits (v0.3)
 
 - No label changes, archive or delete. No attachments on outgoing mail. Binary
   attachments give metadata only.
