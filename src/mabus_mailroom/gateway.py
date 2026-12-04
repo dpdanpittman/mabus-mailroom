@@ -70,6 +70,8 @@ class GoogleAuthTransport(httpx.AsyncBaseTransport):
         body = await gw.request_body(request)
         headers = {gw.ALIAS_HEADER: self._alias}
         content_type = request.headers.get("content-type")
+        if body and content_type:
+            headers["content-type"] = content_type
         resp = await self._client.request(method, target, content=body if body else None, headers=headers)
         out = {"content-type": resp.headers.get("content-type", "application/json")}
         return httpx.Response(resp.status_code, headers=out, content=resp.content)

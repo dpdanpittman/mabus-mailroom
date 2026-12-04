@@ -40,6 +40,7 @@ import struct
 import sys
 import time
 from pathlib import Path
+from urllib.parse import parse_qs
 
 import httpx
 
@@ -187,11 +188,29 @@ class GateClient:
             headers["content-type"] = content_type
         if authorization:
             headers["authorization"] = authorization
-        return await self._client.request(method, target, content=body if body else None, headers=headers)
+        path, _, query = target.removeprefix(gw.GATE_ROUTE).partition("?")
+        family = gw.family_of(path)
+        if family is None:
+            raise AdapterError("unrecognized gate destination")
+        cap = gw.FAMILY_RESPONSE_CAPS[family]
+        content_read = family == gw.FAMILY_DRIVE and method == "GET" and (
+            path.endswith("/export") or "media" in parse_qs(query).get("alt", ()))
+        if content_read:
+            from .service import DRIVE_CONTENT_BYTES
+            cap = min(cap, DRIVE_CONTENT_BYTES)
+        async with self._client.stream(method, target, content=body or None, headers=headers) as response:
+            data = bytearray()
+            async for chunk in response.aiter_bytes(65536):
+                if len(chunk) > cap - len(data):
+                    status = 413 if content_read else 502
+                    return httpx.Response(status, content=_error_body(status, "response over the byte limit"),
+                                          headers={"content-type": "application/json"})
+                data.extend(chunk)
+            return httpx.Response(response.status_code, content=bytes(data),
+                                  headers={"content-type": response.headers.get("content-type", "application/json")})
 
     async def aclose(self) -> None:
         await self._client.aclose()
-        await self._inner.aclose()
 
 
 class TokenUrlTransport(httpx.AsyncBaseTransport):
@@ -317,9 +336,16 @@ class GoogleAuthApp:
         return family
 
     @staticmethod
-    def _check_grant(family: str, acc: Account) -> None:
+    def _check_grant(family: str, acc: Account, method: str, target: str) -> None:
         if family == gw.FAMILY_CALENDAR and not acc.can_calendar:
             raise _Refused(403, f"account {acc.alias!r} has no calendar grant", "insufficientPermissions")
+        if method != "GET" and family == gw.FAMILY_CALENDAR and not acc.can_calendar_write:
+            raise _Refused(403, "account has no Calendar write grant", "insufficientPermissions")
+        if method != "GET" and family == gw.FAMILY_GMAIL:
+            path = target.partition("?")[0]
+            allowed = acc.can_send if path.endswith(("/messages/send", "/drafts/send")) else acc.can_draft
+            if not allowed:
+                raise _Refused(403, "account has no grant for this Gmail write", "insufficientPermissions")
         if family in (gw.FAMILY_DRIVE, gw.FAMILY_UPLOAD) and not acc.can_drive:
             raise _Refused(403, f"account {acc.alias!r} has no Drive grant", "insufficientPermissions")
 
@@ -336,19 +362,19 @@ class GoogleAuthApp:
             return 401, "application/json", _error_body(
                 401, f"{exc}; the owner re-runs `mabus-mailroom add` where the token store is writable",
                 "reauthRequired")
-        except OAuthError as exc:
-            return 502, "application/json", _error_body(502, str(exc))
+        except OAuthError:
+            return 502, "application/json", _error_body(502, "Google credential renewal failed")
         except httpx.HTTPError as exc:
             return 502, "application/json", _error_body(502, f"the gate or Google is unreachable ({type(exc).__name__})")
         except Exception as exc:  # noqa: BLE001 - one answer, never a traceback to the caller
-            log.exception("adapter request failed")
+            log.error("adapter request failed (%s)", type(exc).__name__)
             return 500, "application/json", _error_body(500, f"internal error ({type(exc).__name__})")
 
     async def _handle(self, method: str, target: str, headers: list[tuple[str, str]],
                       body: bytes) -> tuple[int, str, bytes]:
         family = self._check_family(method, target)
         alias, acc = self._account_for(headers)
-        self._check_grant(family, acc)
+        self._check_grant(family, acc, method, target)
         content_type = gw.header_value(headers, "content-type")
         if not gw.content_type_allowed(family, content_type, bool(body)):
             raise _Refused(400, f"content-type {content_type!r} is not accepted for the {family} family")
@@ -366,12 +392,12 @@ class GoogleAuthApp:
                                          authorization=f"Bearer {access_token}")
 
         resp = await _call(await cache.get())
-        if 300 <= resp.status_code < 400:
-            # Never followed; a redirect here means something is wrong upstream, not a hop to take.
-            return 502, "application/json", _error_body(502, "the upstream answered a redirect; refusing it")
         if resp.status_code == 401 and method == "GET":
             # A read may repeat exactly once after a forced refresh; a write never repeats.
             resp = await _call(await cache.get(True))
+        if 300 <= resp.status_code < 400:
+            # Never followed; a redirect here means something is wrong upstream, not a hop to take.
+            return 502, "application/json", _error_body(502, "the upstream answered a redirect; refusing it")
         if len(resp.content) > gw.FAMILY_RESPONSE_CAPS[family]:
             return 502, "application/json", _error_body(502, "upstream response over the family's cap")
         return resp.status_code, resp.headers.get("content-type") or "application/json", resp.content
@@ -519,7 +545,7 @@ async def serve(app: GoogleAuthApp, path: str, allowed_uids: set[int], mode: int
     """Bind and serve until `stop` is set (SIGTERM/SIGINT for the CLI)."""
     sock = prepare_socket(path, mode, group)
     stop = stop or asyncio.Event()
-    server = await asyncio.start_server(lambda r, w: _connection(app, r, w, allowed_uids), sock=sock)
+    server = await asyncio.start_unix_server(lambda r, w: _connection(app, r, w, allowed_uids), sock=sock)
     log.info("serving %s for uid(s) %s", path, sorted(allowed_uids))
     try:
         await stop.wait()
@@ -537,6 +563,7 @@ async def serve(app: GoogleAuthApp, path: str, allowed_uids: set[int], mode: int
 def cmd_google_auth_adapter(args) -> int:
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                         format="mabus-mailroom google-auth-adapter %(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # never log search queries or resource URLs
     if args.home:
         os.environ["MABUS_MAILROOM_HOME"] = args.home
     try:

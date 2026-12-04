@@ -228,6 +228,8 @@ def cmd_serve(args) -> int:
     if args.http_writes and not args.no_confirm_send:
         return _err("--http-writes is allowed only with --no-confirm-send: the caller must have its own approval "
                     "step in front of the port (here: an operating-system limit on who may connect)")
+    if args.http_writes and args.read_only:
+        return _err("--http-writes and --read-only contradict each other: --read-only serves no write tools")
     if args.http_writes and not args.google_auth_socket:
         return _err("--http-writes needs --google-auth-socket PATH: the write door keeps no Google credentials and "
                     "no direct network path; the gateway-side adapter serves them "
@@ -235,12 +237,12 @@ def cmd_serve(args) -> int:
     if args.google_auth_socket and not (listen and args.http_writes):
         return _err("--google-auth-socket is the write door's only way out: it applies only together with "
                     "--http and --http-writes")
-    if args.http_writes and args.read_only:
-        return _err("--http-writes and --read-only contradict each other: --read-only serves no write tools")
     read_only = args.read_only or (listen is not None and not args.http_writes)
     gateway = bool(args.google_auth_socket)
 
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="mabus-mailroom %(levelname)s %(message)s")
+    if gateway:
+        logging.getLogger("httpx").setLevel(logging.WARNING)  # request URLs may carry mail search text
     cfg = Config.load()
     # The gateway door opens no token store at all: credentials live in the google-auth adapter.
     store = None if gateway else (_open_store(cfg) if cfg.accounts else None)

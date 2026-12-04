@@ -102,7 +102,7 @@ class TargetRefused(Exception):
 def family_of(path: str) -> str | None:
     """The family a Google path belongs to, or None when it starts with none of the prefixes."""
     for family, prefix in FAMILY_PREFIXES:
-        if path.startswith(prefix):
+        if (path == prefix if family == FAMILY_TOKEN else path.startswith(prefix) and len(path) > len(prefix)):
             return family
     return None
 
@@ -194,25 +194,14 @@ async def request_body(request) -> bytes:
     Works for buffered and async streams alike; everything the mailroom clients send is bytes
     (JSON bodies and Drive multipart payloads), so this never blocks on real I/O.
     """
-    stream = getattr(request, "stream", None)
-    if stream is None:
-        return b""
-    if hasattr(stream, "__aiter__"):
-        return b"".join([chunk async for chunk in stream])
-    return b"".join(stream)
+    return await request.aread()
 
 
 
 def unix_async_transport(path: str):
-    """An httpx async transport that dials a Unix socket: the transport-level ``uds`` option
-    (documented for 0.27 through today), with the ``network_uds`` spelling httpcore 1.x uses,
-    in case httpx adopts it."""
+    """Connect to the specified Unix socket only; there is no TCP fallback."""
     import httpx
-
-    try:
-        return httpx.AsyncHTTPTransport(uds=path)
-    except TypeError:  # a future spelling
-        return httpx.AsyncHTTPTransport(network_uds=path)
+    return httpx.AsyncHTTPTransport(uds=path)
 
 
 # ---------------------------------------------------------------- request parsing (adapter socket)

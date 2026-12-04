@@ -144,10 +144,10 @@ async def test_adapter_forwards_gmail_calendar_and_drive(tmp_path):
         assert len(tok) == 1 and tok[0]['ct'] == 'application/x-www-form-urlencoded'
         assert b'refresh_token=rt-home' in tok[0]['body'] and b'client_secret=csecret-1' in tok[0]['body']
 
-        status, _, _ = await app.handle('GET', '/calendar/v1/users/me/calendarList',
+        status, _, _ = await app.handle('GET', '/calendar/v3/users/me/calendarList',
                                         [('x-mailroom-alias', 'home')], b'')
         assert status == 200
-        assert fg.api_calls('/calendar')[0]['target'] == '/google-api/calendar/v1/users/me/calendarList'
+        assert fg.api_calls('/calendar')[0]['target'] == '/google-api/calendar/v3/users/me/calendarList'
 
         status, _, _ = await app.handle('POST', '/upload/drive/v3/files?uploadType=multipart&fields=id',
                                         [('x-mailroom-alias', 'home'),
@@ -210,11 +210,13 @@ async def test_frontend_cannot_reach_token_or_leave_the_families(tmp_path):
         status, _, _ = await answer('GET', '/gmail/v1/users/me/messages')   # no alias header
         assert status == 400
         # a calendar or Drive path needs the account's grant
-        status, _, body = await answer('GET', '/calendar/v1/users/me/calendarList',
+        status, _, body = await answer('GET', '/calendar/v3/users/me/calendarList',
                                        [('x-mailroom-alias', 'other')])
         assert status == 403 and 'no calendar grant' in json.loads(body)['error']['message']
         status, _, _ = await answer('GET', '/drive/v3/files', [('x-mailroom-alias', 'other')])
         assert status == 403
+        status, _, _ = await answer('POST', '/gmail/v1/users/me/messages/send', [('x-mailroom-alias', 'other')])
+        assert status == 403 and not fg.token_calls()
         # headers the frontend invented are dropped, not forwarded: the adapter builds its own
         await answer('GET', '/gmail/v1/users/me/labels',
                      [('x-mailroom-alias', 'home'), ('authorization', 'Bearer stolen'),
@@ -242,13 +244,13 @@ async def test_adapter_error_shapes(tmp_path):
                                            [('x-mailroom-alias', 'other')], b'')
         assert status == 401
         error = json.loads(body)['error']
-        assert error['reason'] == 'reauthRequired' and 'mabus-mailroom add' in error['message']
+        assert error['errors'][0]['reason'] == 'reauthRequired' and 'mabus-mailroom add' in error['message']
 
         # an upstream redirect is refused, never followed
-        status, _, body = await app.handle('GET', '/calendar/v1/users/me/calendarList',
+        status, _, body = await app.handle('GET', '/calendar/v3/users/me/calendarList',
                                            [('x-mailroom-alias', 'home')], b'')
         assert status == 502 and 'redirect' in json.loads(body)['error']['message']
-        assert all(c['target'] == '/google-api/calendar/v1/users/me/calendarList' for c in fg.api_calls())
+        assert all(c['target'] == '/google-api/calendar/v3/users/me/calendarList' for c in fg.api_calls())
 
         # a body over the family cap is cut at the door
         status, _, _ = await app.handle('POST', '/calendar/v3/calendars/primary/events',
@@ -269,7 +271,7 @@ async def test_adapter_error_shapes(tmp_path):
             raise httpx.ConnectError('gate is down')
 
         gate2 = ga.GateClient(httpx.MockTransport(unreachable), ga.RunTokenSource(RUN_TOKEN, None))
-        app2 = ga.GoogleAuthApp(config(), seal(tmp_path), gate2)
+        app2 = ga.GoogleAuthApp.open(config(), seal(tmp_path), gate2)
         status, _, body = await app2.handle('GET', '/gmail/v1/users/me/labels',
                                             [('x-mailroom-alias', 'home')], b'')
         assert status == 502 and 'unreachable' in json.loads(body)['error']['message']
@@ -454,7 +456,7 @@ async def test_door_clients_gmail_calendar_drive_end_to_end(tmp_path):
             assert await gmail.list_message_ids('in:anywhere', 5) == ['m1']
             assert (await gmail.get_message('m1'))['id'] == 'm1'
             assert await gmail.create_draft('cmF3', None) == {'id': 'D1'}
-            assert await calendar.list_calendars()[0]['id'] == 'primary'
+            assert (await calendar.list_calendars())[0]['id'] == 'primary'
             assert await drive.read_media('F', 1024) == b'fixture text'
             assert (await drive.create_file('n', 'text/plain', b'abc'))['id'] == 'F'
             up = fg.api_calls('/upload')[0]
@@ -462,6 +464,23 @@ async def test_door_clients_gmail_calendar_drive_end_to_end(tmp_path):
         assert fg.api_calls()
         assert all(c['auth'] == 'Bearer at-home' for c in fg.api_calls())
         assert all(c['token'] == RUN_TOKEN for c in fg.calls)
+    finally:
+        await app.aclose()
+        await gate.aclose()
+
+
+async def test_drive_content_is_capped_before_buffering_the_whole_gate_reply(tmp_path):
+    class Oversized(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(33):
+                yield b'x' * 65536
+            pytest.fail('adapter read beyond the 2 MiB limit')
+
+    fg = FakeGate(access={'rt-home': 'at-home'}, answer=lambda method, path: httpx.Response(200, stream=Oversized()))
+    app, gate = make_app(tmp_path, fg)
+    try:
+        status, _, _ = await app.handle('GET', '/drive/v3/files/F?alt=media', [('x-mailroom-alias','home')], b'')
+        assert status == 413
     finally:
         await app.aclose()
         await gate.aclose()
@@ -550,7 +569,7 @@ async def test_gateway_service_scopes_decide_calendar_and_drive_clients():
         await close()
 
 
-async def test_gateway_mode_opens_no_token_store(monkeypatch):
+def test_gateway_mode_opens_no_token_store(monkeypatch):
     monkeypatch.setattr(server.Config, 'load', classmethod(lambda cls: config()))
 
     def no_store(_cfg):
