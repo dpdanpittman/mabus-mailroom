@@ -342,9 +342,10 @@ class GoogleAuthApp:
         if method != "GET" and family == gw.FAMILY_CALENDAR and not acc.can_calendar_write:
             raise _Refused(403, "account has no Calendar write grant", "insufficientPermissions")
         if method != "GET" and family == gw.FAMILY_GMAIL:
-            path = target.partition("?")[0]
-            allowed = acc.can_send if path.endswith(("/messages/send", "/drafts/send")) else acc.can_draft
-            if not allowed:
+            resource = target.partition("?")[0].removeprefix("/gmail/v1/users/me/")
+            allowed = ((resource == "drafts" and acc.can_draft) or
+                       (resource in ("messages/send", "drafts/send") and acc.can_send))
+            if method != "POST" or not allowed:
                 raise _Refused(403, "account has no grant for this Gmail write", "insufficientPermissions")
         if family in (gw.FAMILY_DRIVE, gw.FAMILY_UPLOAD) and not acc.can_drive:
             raise _Refused(403, f"account {acc.alias!r} has no Drive grant", "insufficientPermissions")
