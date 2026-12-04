@@ -16,8 +16,9 @@ from pathlib import Path
 import httpx
 
 from . import __version__
-from .config import (KNOWN_SCOPES, MODE_DRAFTS, MODE_READONLY, MODE_SCOPES, MODE_SEND, SCOPE_CALENDAR_READONLY, SCOPE_COMPOSE,
-                     SCOPE_READONLY, Account, Config, ConfigError, validate_alias)
+from .config import (KNOWN_SCOPES, MODE_DRAFTS, MODE_READONLY, MODE_SCOPES, MODE_SEND, SCOPE_CALENDAR_EVENTS,
+                     SCOPE_CALENDAR_READONLY, SCOPE_COMPOSE, SCOPE_DRIVE_FILE, SCOPE_READONLY, WRITE_SCOPES,
+                     WRITE_SCOPE_LABELS, Account, Config, ConfigError, validate_alias)
 from .gmail import GmailClient
 from .oauth import (OAuthClient, OAuthError, build_auth_url, exchange_code, make_pkce_pair, revoke_token,
                     wait_for_redirect)
@@ -83,7 +84,14 @@ def cmd_add(args) -> int:
         return _err("no OAuth client yet: pass --client-file path/to/client_secret.json (a Desktop app client)")
 
     mode = MODE_SEND if args.send else MODE_DRAFTS if args.drafts else MODE_READONLY
-    scopes = list(MODE_SCOPES[mode]) + ([SCOPE_CALENDAR_READONLY] if args.calendar else [])
+    scopes = list(MODE_SCOPES[mode])
+    if args.calendar_write:
+        # calendar.events also covers reading events; calendar.readonly keeps calendarList.list working
+        scopes += [SCOPE_CALENDAR_EVENTS, SCOPE_CALENDAR_READONLY]
+    elif args.calendar:
+        scopes += [SCOPE_CALENDAR_READONLY]
+    if args.drive:
+        scopes.append(SCOPE_DRIVE_FILE)
     verifier, challenge = make_pkce_pair()
     state = secrets.token_urlsafe(24)
 
@@ -114,6 +122,12 @@ def cmd_add(args) -> int:
                 final_mode = MODE_READONLY
             if args.calendar and SCOPE_CALENDAR_READONLY not in granted:
                 print("The calendar permission was not granted; saving this account without calendar access.",
+                      file=sys.stderr)
+            if args.calendar_write and SCOPE_CALENDAR_EVENTS not in granted:
+                print("The calendar-write permission was not granted; saving this account without calendar write "
+                      "access (event reads stay only if calendar.readonly was granted).", file=sys.stderr)
+            if args.drive and SCOPE_DRIVE_FILE not in granted:
+                print("The Drive permission was not granted; saving this account without Drive access.",
                       file=sys.stderr)
             access = tokens["access_token"]
 
@@ -206,9 +220,16 @@ def cmd_serve(args) -> int:
     from .server import build_server, build_service
 
     listen = parse_http_listen(args.http) if args.http else None
-    if listen and args.no_confirm_send:
+    if listen and args.no_confirm_send and not args.http_writes:
         return _err("--http serves read-only; --no-confirm-send does not apply")
-    read_only = args.read_only or listen is not None
+    if args.http_writes and not listen:
+        return _err("--http-writes needs --http 127.0.0.1:PORT (writes over stdio need only --no-confirm-send)")
+    if args.http_writes and not args.no_confirm_send:
+        return _err("--http-writes is allowed only with --no-confirm-send: the caller must have its own approval "
+                    "step in front of the port (here: an operating-system limit on who may connect)")
+    if args.http_writes and args.read_only:
+        return _err("--http-writes and --read-only contradict each other: --read-only serves no write tools")
+    read_only = args.read_only or (listen is not None and not args.http_writes)
 
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="mabus-mailroom %(levelname)s %(message)s")
     cfg = Config.load()
@@ -236,7 +257,9 @@ def cmd_serve(args) -> int:
 def cmd_export_credential(args) -> int:
     """Print ONE stored secret (the OAuth client, or one account's refresh token) as JSON on stdout, for a pipe into a
     sealing tool (systemd-creds encrypt). Refused unless stdout is a pipe, so it never lands on a screen, in a file
-    or in the journal."""
+    or in the journal. Without --write-service, any account or token holding a write scope (gmail.compose,
+    calendar.events, drive.file) is refused: a service copy is read-only. --write-service allows exactly those
+    three, for a guarded write service whose port only a trusted caller can reach."""
     if sys.stdout.isatty():
         return _err("export-credential writes a secret: pipe it into the sealing tool, never to a terminal")
     try:
@@ -253,26 +276,49 @@ def cmd_export_credential(args) -> int:
         alias = validate_alias(args.what)
         if alias not in cfg.accounts:
             return _err(f"no account {alias!r}")
-        if SCOPE_COMPOSE in cfg.accounts[alias].scopes:
-            return _err(f"account {alias!r} holds the gmail.compose (draft and send) grant; a service copy is read-only, "
-                        f"so re-add it read-only (`mabus-mailroom add {alias}` without --drafts or --send) first")
+        if not args.write_service:
+            held = [s for s in WRITE_SCOPES if s in cfg.accounts[alias].scopes]
+            if held:
+                return _err(_write_scope_refusal("account", alias, held))
         key = account_key(alias)
     value = _open_store(cfg).get(key)
     if not value:
         return _err(f"nothing stored under {key}")
     if args.what != "client" and not isinstance(value.get("scopes"), list):
         return _err(f"the stored token of {args.what!r} records no scopes; re-add the account read-only first")
-    if args.what != "client" and SCOPE_COMPOSE in value["scopes"]:
-        return _err(f"the stored token of {args.what!r} carries the gmail.compose (draft and send) grant; a service "
-                    f"copy is read-only, so re-add the account read-only first")
+    if args.what != "client" and any(not isinstance(s, str) or s not in KNOWN_SCOPES for s in value["scopes"]):
+        return _err("stored token carries an unrecognized scope; reauthorize with only Mailroom's documented grants")
+    if args.what != "client" and not args.write_service:
+        held = [s for s in WRITE_SCOPES if s in value["scopes"]]
+        if held:
+            return _err(_write_scope_refusal("token", args.what, held))
     sys.stdout.write(json.dumps(value, separators=(",", ":")))
     sys.stdout.flush()
     return 0
 
 
+def _write_scope_refusal(kind: str, name: str, held: list[str]) -> str:
+    """The v0.3.0 refusal, word for word, when gmail.compose is the only write scope held."""
+    label = " and ".join(WRITE_SCOPE_LABELS[s] for s in held)
+    if kind == "account":
+        if held == [SCOPE_COMPOSE]:
+            return (f"account {name!r} holds the {label} grant; a service copy is read-only, "
+                    f"so re-add it read-only (`mabus-mailroom add {name}` without --drafts or --send) first")
+        return (f"account {name!r} holds the {label} grant; a service copy is read-only, "
+                f"so re-add it without the write flags (`mabus-mailroom add {name}` with neither --send nor "
+                f"--calendar-write nor --drive) first")
+    if held == [SCOPE_COMPOSE]:
+        return (f"the stored token of {name!r} carries the {label} grant; a service copy is read-only, "
+                f"so re-add the account read-only first")
+    return (f"the stored token of {name!r} carries the {label} grant; a service copy is read-only, "
+            f"so re-add the account without the write flags first")
+
+
 def cmd_service_config(args) -> int:
-    """Print the non-secret config for a read-only service copy: the named accounts, mode readonly, their granted
-    read scopes, store 'credentials' (secrets come from systemd credentials, never from this file)."""
+    """Print the non-secret config for a service copy: the named accounts, their mode and granted scopes, store
+    'credentials' (secrets come from systemd credentials, never from this file). Without --write-service the copy
+    is read-only, exactly as v0.3.0 printed it; with --write-service the real mode and all granted scopes, for a
+    guarded write service whose port only a trusted caller can reach."""
     cfg = Config.load()
     out = {"version": 1, "store": "credentials", "accounts": {}}
     for alias in args.aliases.split(","):
@@ -280,8 +326,12 @@ def cmd_service_config(args) -> int:
         acc = cfg.accounts.get(alias)
         if acc is None:
             return _err(f"no account {alias!r}")
-        out["accounts"][alias] = {"email": acc.email, "mode": MODE_READONLY,
-                                  "scopes": sorted(set(acc.scopes) & {SCOPE_READONLY, SCOPE_CALENDAR_READONLY})}
+        if args.write_service:
+            out["accounts"][alias] = {"email": acc.email, "mode": acc.mode,
+                                      "scopes": sorted(set(acc.scopes) & KNOWN_SCOPES)}
+        else:
+            out["accounts"][alias] = {"email": acc.email, "mode": MODE_READONLY,
+                                      "scopes": sorted(set(acc.scopes) & {SCOPE_READONLY, SCOPE_CALENDAR_READONLY})}
     print(json.dumps(out, indent=2))
     return 0
 
@@ -299,8 +349,13 @@ def build_parser() -> argparse.ArgumentParser:
     m = a.add_mutually_exclusive_group()
     m.add_argument("--drafts", action="store_true", help="also allow creating drafts (gmail.compose); default is read-only")
     m.add_argument("--send", action="store_true", help="allow drafts AND sending real email (gmail.compose)")
-    a.add_argument("--calendar", action="store_true",
-                   help="also allow READING Google Calendar (calendar.readonly); independent of the mail mode")
+    cal = a.add_mutually_exclusive_group()
+    cal.add_argument("--calendar", action="store_true",
+                     help="also allow READING Google Calendar (calendar.readonly); independent of the mail mode")
+    cal.add_argument("--calendar-write", action="store_true",
+                     help="also allow WRITING Google Calendar events (calendar.events; includes event reads)")
+    a.add_argument("--drive", action="store_true",
+                   help="also allow Google Drive for files this app created or the user opened with it (drive.file)")
     a.add_argument("--client-file", help="Desktop-app OAuth client JSON from Google Cloud (needed the first time)")
     a.add_argument("--store", choices=["auto", "keyring", "file", "command"], default=None,
                    help="where tokens live (first run only): OS keychain, encrypted file, or a password manager CLI")
@@ -332,15 +387,26 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-confirm-send", action="store_true",
                    help="do not ask the human (MCP elicitation) before each send; rely on the client's own approval")
     s.add_argument("--http", metavar="127.0.0.1:PORT",
-                   help="serve MCP over streamable HTTP on a loopback address instead of stdio (always read-only)")
+                   help="serve MCP over streamable HTTP on a loopback address instead of stdio (read-only unless "
+                        "--http-writes)")
+    s.add_argument("--http-writes", action="store_true",
+                   help="with --http and --no-confirm-send: serve the write tools too, for a guarded door. The port "
+                        "has no client authentication of its own; it is safe only when the operator limits who may "
+                        "connect (a firewall rule admitting one user, for example)")
     s.set_defaults(func=cmd_serve)
 
     e = sub.add_parser("export-credential", help="print one stored secret as JSON into a pipe (for sealing)")
     e.add_argument("what", help="'client' or an account alias")
+    e.add_argument("--write-service", action="store_true",
+                   help="allow the gmail.compose, calendar.events and drive.file grants, for a guarded write service "
+                        "copy (without it, any write grant is refused)")
     e.set_defaults(func=cmd_export_credential)
 
-    sc = sub.add_parser("service-config", help="print the non-secret config of a read-only service copy")
+    sc = sub.add_parser("service-config", help="print the non-secret config of a service copy")
     sc.add_argument("--aliases", required=True, help="comma-separated account aliases")
+    sc.add_argument("--write-service", action="store_true",
+                    help="print the real mode and granted scopes (for a guarded write service copy), not the "
+                         "read-only view")
     sc.set_defaults(func=cmd_service_config)
     return p
 
