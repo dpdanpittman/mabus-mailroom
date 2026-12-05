@@ -282,14 +282,32 @@ calendar (for example a gateway that serves scheduled jobs), run a separate copy
   authentication of its own, so put it behind something that has, and keep other local
   users from reaching the port (a firewall rule by user, for example).
 
-**Guarded write service:** `--http-writes` has **no client authentication**. Loopback alone
-does not protect a write-capable service from other local users. Limit connections to one
-trusted, approving caller at the OS boundary *before* starting it. Only then use
-`serve --http 127.0.0.1:PORT --http-writes --no-confirm-send`; `--read-only` is incompatible.
-Keep this service and its OAuth grants under a separate identity from the read-only service
-and its clients. `service-config --write-service` preserves account modes and grants;
-`export-credential --write-service` permits the corresponding write scopes but still requires
-a pipe. Never copy a write token into the client user's config or store.
+**Guarded write service:** `--http-writes` has **no client authentication** of its own, and it
+keeps no Google credentials at all: it requires `--google-auth-socket PATH`, a credential
+adapter (below) that it reaches over a private Unix socket. The door's only way to Google is
+that socket; it opens no token store, holds no OAuth cache, and dials no network. Limit
+connections to the port to one trusted, approving caller at the OS boundary *before* starting
+it. Only then use `serve --http 127.0.0.1:PORT --http-writes --no-confirm-send
+--google-auth-socket /run/mabus-google-auth/api.sock`; `--read-only` is incompatible. Keep the
+door under a separate identity from the read-only service and its clients, with the OAuth
+grants sealed for the adapter instead: `service-config --write-service` preserves account
+modes and grants; `export-credential --write-service` permits the corresponding write scopes
+but still requires a pipe. Never copy a write token into the client user's config or store.
+
+## A Google credential adapter (the write door's other half)
+
+`mabus-mailroom google-auth-adapter` runs the gateway-side half of the write service: one
+Unix socket (default `/run/mabus-google-auth/api.sock`, mode 0660), one caller — the door's
+uid, checked with `SO_PEERCRED` (`--frontend-uid`, default `mabus-mailroom-door`). It reads
+the OAuth client and each account's refresh token from `$CREDENTIALS_DIRECTORY`
+(`mailroom-client`, `mailroom-account-<alias>`, the same sealed files `export-credential`
+prints), refreshes access tokens in memory, and forwards each of the door's Google calls as
+`/google-api<google path>` to a gate (`--gate-socket`, default `/run/mabus-gate/api.sock`),
+authenticating with a signed run token from `--token-file` (default
+`$CREDENTIALS_DIRECTORY/run-token`) that it keeps refreshing (`--refresh-socket`). The door
+cannot reach the OAuth token endpoint, name a host, add a header, follow a redirect, or leave
+the Gmail/Calendar/Drive path families; writes are never retried, and a rotated refresh token
+stays in memory because the credentials store is read-only.
 
 Calendar tools: `list_events` takes `start` and `end` as `YYYY-MM-DD` (midnight in the
 server's own time zone) or an RFC 3339 time with an offset. One answer stays within the
@@ -440,7 +458,8 @@ server.
 ```
 
 The tests use fake Gmail clients, fake password-manager CLIs and `httpx.MockTransport`.
-They never call Google or a real vault.
+They never call Google, a real vault, or a socket: the gateway-split tests run the door and
+the google-auth adapter against in-memory transports only.
 
 ## History
 

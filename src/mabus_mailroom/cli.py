@@ -1,4 +1,4 @@
-"""Command line: mabus-mailroom add | list | remove | serve."""
+"""Command line: mabus-mailroom add | list | remove | serve | google-auth-adapter."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from pathlib import Path
 import httpx
 
 from . import __version__
+from . import googlewire as gw
 from .config import (KNOWN_SCOPES, MODE_DRAFTS, MODE_READONLY, MODE_SCOPES, MODE_SEND, SCOPE_CALENDAR_EVENTS,
                      SCOPE_CALENDAR_READONLY, SCOPE_COMPOSE, SCOPE_DRIVE_FILE, SCOPE_READONLY, WRITE_SCOPES,
                      WRITE_SCOPE_LABELS, Account, Config, ConfigError, validate_alias)
@@ -229,13 +230,35 @@ def cmd_serve(args) -> int:
                     "step in front of the port (here: an operating-system limit on who may connect)")
     if args.http_writes and args.read_only:
         return _err("--http-writes and --read-only contradict each other: --read-only serves no write tools")
+    if args.http_writes and not args.google_auth_socket:
+        return _err("--http-writes needs --google-auth-socket PATH: the write door keeps no Google credentials and "
+                    "no direct network path; the gateway-side adapter serves them "
+                    "(mabus-mailroom google-auth-adapter)")
+    if args.google_auth_socket and not (listen and args.http_writes):
+        return _err("--google-auth-socket is the write door's only way out: it applies only together with "
+                    "--http and --http-writes")
     read_only = args.read_only or (listen is not None and not args.http_writes)
+    gateway = bool(args.google_auth_socket)
 
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="mabus-mailroom %(levelname)s %(message)s")
+    if gateway:
+        logging.getLogger("httpx").setLevel(logging.WARNING)  # request URLs may carry mail search text
     cfg = Config.load()
-    store = _open_store(cfg) if cfg.accounts else None
+    # The gateway door opens no token store at all: credentials live in the google-auth adapter.
+    store = None if gateway else (_open_store(cfg) if cfg.accounts else None)
 
     async def main() -> None:
+        if gateway:
+            from .gateway import build_gateway_service
+            from .googlewire import unix_async_transport
+            service, close_transports = build_gateway_service(
+                cfg, unix_async_transport(args.google_auth_socket), read_only=read_only)
+            try:
+                server = build_server(service, confirm_send=not args.no_confirm_send)
+                await server.run_streamable_http_async(host=listen[0], port=listen[1])
+            finally:
+                await close_transports()
+            return
         async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as http:
             if store is None:
                 from .service import MultiGmail
@@ -250,6 +273,15 @@ def cmd_serve(args) -> int:
 
     asyncio.run(main())
     return 0
+
+
+# ----------------------------------------------------------------------------- gateway adapter
+
+
+def cmd_google_auth_adapter(args) -> int:
+    from .googleadapter import cmd_google_auth_adapter as run
+
+    return run(args)
 
 
 # ----------------------------------------------------------------------------- service copies
@@ -393,7 +425,38 @@ def build_parser() -> argparse.ArgumentParser:
                    help="with --http and --no-confirm-send: serve the write tools too, for a guarded door. The port "
                         "has no client authentication of its own; it is safe only when the operator limits who may "
                         "connect (a firewall rule admitting one user, for example)")
+    s.add_argument("--google-auth-socket", metavar="PATH",
+                   help="with --http-writes: the google-auth adapter's Unix socket "
+                        "(/run/mabus-google-auth/api.sock). The write door then keeps no Google credentials at all "
+                        "and its only way to Google is that socket (gateway mode)")
     s.set_defaults(func=cmd_serve)
+
+    g = sub.add_parser("google-auth-adapter",
+                       help="run the gateway-side Google credential adapter (a system service, not for interactive "
+                            "use): serves one Unix socket, one caller")
+    g.add_argument("--socket", metavar="PATH",
+                   default=os.environ.get("MABUS_GOOGLE_AUTH_SOCKET", gw.ADAPTER_SOCKET_DEFAULT),
+                   help="socket to serve the write door on (default: %(default)s)")
+    g.add_argument("--socket-mode", type=lambda s: int(s, 8), default=0o660,
+                   help="socket permission bits, octal (default: 0660: the door's group connects, nobody else)")
+    g.add_argument("--socket-group", metavar="GROUP",
+                   help="group name or gid that owns the socket with the adapter (default: the service's own group)")
+    g.add_argument("--frontend-uid", metavar="UID",
+                   default=os.environ.get("MABUS_GOOGLE_AUTH_FRONTEND_UID", gw.FRONTEND_UID_DEFAULT),
+                   help="user (or uid) of the only peer served, from SO_PEERCRED (default: %(default)s)")
+    g.add_argument("--gate-socket", metavar="PATH",
+                   default=os.environ.get("MABUS_GATE_SOCKET", gw.GATE_SOCKET_DEFAULT),
+                   help="the mabus gate's socket, the only way to Google (default: %(default)s)")
+    g.add_argument("--refresh-socket", metavar="PATH",
+                   default=os.environ.get("MABUS_REFRESH_SOCKET", gw.REFRESH_SOCKET_DEFAULT),
+                   help="the mint's refresh socket for the signed run token (default: %(default)s)")
+    g.add_argument("--token-file", metavar="PATH",
+                   help="the signed run token (default: $CREDENTIALS_DIRECTORY/run-token, LoadCredential=run-token)")
+    g.add_argument("--credentials-dir", metavar="DIR",
+                   help="systemd credentials directory with mailroom-client and mailroom-account-<alias> "
+                        "(default: $CREDENTIALS_DIRECTORY)")
+    g.add_argument("--home", metavar="DIR", help="config directory (same as MABUS_MAILROOM_HOME)")
+    g.set_defaults(func=cmd_google_auth_adapter)
 
     e = sub.add_parser("export-credential", help="print one stored secret as JSON into a pipe (for sealing)")
     e.add_argument("what", help="'client' or an account alias")
