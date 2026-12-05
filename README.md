@@ -282,13 +282,16 @@ calendar (for example a gateway that serves scheduled jobs), run a separate copy
   authentication of its own, so put it behind something that has, and keep other local
   users from reaching the port (a firewall rule by user, for example).
 
-**Guarded write service:** `--http-writes` has **no client authentication** of its own, and it
-keeps no Google credentials at all: it requires `--google-auth-socket PATH`, a credential
+**Guarded write service:** `--http-writes` has no password or token of its own; it answers one
+local user only, named by the required `--http-peer-user USER` (the gateway's). For every HTTP
+request it looks up the caller's socket in `/proc/self/net/tcp` by its address pair and answers
+403 unless the kernel says that user owns it (IPv4 loopback only, never root). It keeps no Google
+credentials at all: it requires `--google-auth-socket PATH`, a credential
 adapter (below) that it reaches over a private Unix socket. The door's only way to Google is
-that socket; it opens no token store, holds no OAuth cache, and dials no network. Limit
-connections to the port to one trusted, approving caller at the OS boundary *before* starting
-it. Only then use `serve --http 127.0.0.1:PORT --http-writes --no-confirm-send
---google-auth-socket /run/mabus-google-auth/api.sock`; `--read-only` is incompatible. Keep the
+that socket; it opens no token store, holds no OAuth cache, and dials no network. Also limit
+connections to the port to that one trusted, approving caller at the OS boundary (a firewall
+rule by user) as a second limit. Then use `serve --http 127.0.0.1:PORT --http-writes
+--no-confirm-send --http-peer-user GATEWAY_USER --google-auth-socket /run/mabus-google-auth/api.sock`; `--read-only` is incompatible. Keep the
 door under a separate identity from the read-only service and its clients, with the OAuth
 grants sealed for the adapter instead: `service-config --write-service` preserves account
 modes and grants; `export-credential --write-service` permits the corresponding write scopes

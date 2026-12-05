@@ -237,6 +237,20 @@ def cmd_serve(args) -> int:
     if args.google_auth_socket and not (listen and args.http_writes):
         return _err("--google-auth-socket is the write door's only way out: it applies only together with "
                     "--http and --http-writes")
+    if args.http_writes and not args.http_peer_user:
+        return _err("--http-writes needs --http-peer-user USER: the write port answers one local user only (the "
+                    "gateway's), checked by the kernel's owner of each caller's socket, never only a firewall rule")
+    if args.http_peer_user and not args.http_writes:
+        return _err("--http-peer-user applies only together with --http-writes")
+    peer_uid = None
+    if args.http_peer_user:
+        from .gateway import PEER_HOST, PeerUserError, resolve_peer_uid
+        if listen[0] != PEER_HOST:
+            return _err("--http-peer-user needs --http 127.0.0.1:PORT (the caller check reads the IPv4 table)")
+        try:
+            peer_uid = resolve_peer_uid(args.http_peer_user)
+        except PeerUserError as e:
+            return _err(str(e))
     read_only = args.read_only or (listen is not None and not args.http_writes)
     gateway = bool(args.google_auth_socket)
 
@@ -249,13 +263,13 @@ def cmd_serve(args) -> int:
 
     async def main() -> None:
         if gateway:
-            from .gateway import build_gateway_service
+            from .gateway import build_gateway_service, run_guarded_http
             from .googlewire import unix_async_transport
             service, close_transports = build_gateway_service(
                 cfg, unix_async_transport(args.google_auth_socket), read_only=read_only)
             try:
                 server = build_server(service, confirm_send=not args.no_confirm_send)
-                await server.run_streamable_http_async(host=listen[0], port=listen[1])
+                await run_guarded_http(server, listen[0], listen[1], peer_uid)
             finally:
                 await close_transports()
             return
@@ -425,6 +439,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="with --http and --no-confirm-send: serve the write tools too, for a guarded door. The port "
                         "has no client authentication of its own; it is safe only when the operator limits who may "
                         "connect (a firewall rule admitting one user, for example)")
+    s.add_argument("--http-peer-user", metavar="USER",
+                   help="with --http-writes (required): the only local user (name or uid) whose connections the "
+                        "write port answers, told by the kernel's owner of the caller's socket; every other caller "
+                        "gets 403 before any tool runs")
     s.add_argument("--google-auth-socket", metavar="PATH",
                    help="with --http-writes: the google-auth adapter's Unix socket "
                         "(/run/mabus-google-auth/api.sock). The write door then keeps no Google credentials at all "
