@@ -506,8 +506,11 @@ async def _connection(app: GoogleAuthApp, reader: asyncio.StreamReader, writer: 
                 await writer.drain()
                 return
             raw_len = gw.header_value(headers, "content-length")
-            length = int(raw_len) if raw_len is not None and raw_len.strip().isdigit() else -1
-            if length < 0:
+            if raw_len is None:
+                length = 0  # RFC 9112 §6.3: neither framing header means no request body.
+            elif raw_len.isascii() and raw_len.isdecimal():
+                length = int(raw_len)
+            else:
                 writer.write(gw.response_bytes(400, _error_body(400, "malformed content-length"), keep_alive=False))
                 await writer.drain()
                 return

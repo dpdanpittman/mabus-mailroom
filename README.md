@@ -311,6 +311,8 @@ authenticating with a signed run token from `--token-file` (default
 cannot reach the OAuth token endpoint, name a host, add a header, follow a redirect, or leave
 the Gmail/Calendar/Drive path families; writes are never retried, and a rotated refresh token
 stays in memory because the credentials store is read-only.
+Requests without `Content-Length` have no body; malformed lengths and `Transfer-Encoding`
+are rejected.
 
 Calendar tools: `list_events` takes `start` and `end` as `YYYY-MM-DD` (midnight in the
 server's own time zone) or an RFC 3339 time with an offset. One answer stays within the
