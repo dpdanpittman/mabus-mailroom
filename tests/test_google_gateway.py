@@ -584,13 +584,14 @@ def test_gateway_mode_opens_no_token_store(monkeypatch):
     monkeypatch.setattr(cli, '_open_store', no_store)
     names = set()
 
-    async def capture(s, **_kw):
+    async def capture(s, host, port, uid):
+        assert (host, port, uid) == ('127.0.0.1', 15161, 4242)
         async with Client(s) as client:
             names.update(t.name for t in (await client.list_tools()).tools)
 
-    monkeypatch.setattr(server.MCPServer, 'run_streamable_http_async', capture)
+    monkeypatch.setattr(gateway, 'run_guarded_http', capture)
     assert cli.main(['serve', '--http', '127.0.0.1:15161', '--http-writes', '--no-confirm-send',
-                     '--google-auth-socket', '/nonexistent-door.sock']) == 0
+                     '--google-auth-socket', '/nonexistent-door.sock', '--http-peer-user', '4242']) == 0
     assert WRITE_TOOLS <= names
 
 
@@ -604,6 +605,100 @@ def test_gateway_flag_combinations(capsys):
     assert cli.main(['serve', '--http', '127.0.0.1:15161', '--http-writes', '--no-confirm-send',
                      '--google-auth-socket', '/x', '--read-only']) == 1
     assert 'contradict each other' in capsys.readouterr().err
+    door = ['serve', '--http', '127.0.0.1:15161', '--http-writes', '--no-confirm-send', '--google-auth-socket', '/x']
+    assert cli.main(door) == 1
+    assert '--http-peer-user' in capsys.readouterr().err
+    assert cli.main(door + ['--http-peer-user', '0']) == 1
+    assert 'must not be root' in capsys.readouterr().err
+    assert cli.main(door + ['--http-peer-user', 'no-such-user-mailroom-test']) == 1
+    assert 'neither a number nor a known user' in capsys.readouterr().err
+    assert cli.main(['serve', '--http', '[::1]:15161', '--http-writes', '--no-confirm-send',
+                     '--google-auth-socket', '/x', '--http-peer-user', '4242']) == 1
+    assert 'needs --http 127.0.0.1:PORT' in capsys.readouterr().err
+    assert cli.main(['serve', '--http', '127.0.0.1:15161', '--http-peer-user', '4242']) == 1
+    assert 'only together with --http-writes' in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ the write port's caller check (review S1)
+
+def _tcp_table(tmp_path, rows):
+    """A /proc/net/tcp double: rows of (local, remote, state, uid)."""
+    lines = ['  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode']
+    for i, (loc, rem, st, uid) in enumerate(rows):
+        lines.append(f'   {i}: {gateway._proc_addr(*loc)} {gateway._proc_addr(*rem)} {st} 00000000:00000000 '
+                     f'00:00000000 00000000 {uid:5d}        0 {1000 + i} 1 0000000000000000 20 4 30 10 -1')
+    p = tmp_path / 'tcp'
+    p.write_text('\n'.join(lines) + '\n')
+    return str(p)
+
+
+CALLER, PORT = ('127.0.0.1', 40312), ('127.0.0.1', 15161)
+
+
+def test_peer_uid_reads_the_callers_socket_owner(tmp_path):
+    table = _tcp_table(tmp_path, [(PORT, CALLER, '01', 990),        # the door's own accepted socket
+                                  (CALLER, PORT, '01', 4242),       # the caller's socket
+                                  (('127.0.0.1', 40313), PORT, '01', 1001)])
+    assert gateway.peer_uid(CALLER, PORT, table) == 4242
+    assert gateway.peer_uid(('127.0.0.1', 40313), PORT, table) == 1001
+    assert gateway.peer_uid(('127.0.0.1', 1), PORT, table) is None
+    assert gateway.peer_uid(None, PORT, table) is None
+    assert gateway.peer_uid(CALLER, PORT, str(tmp_path / 'missing')) is None
+    # not ESTABLISHED, or two rows for one 4-tuple: no answer
+    assert gateway.peer_uid(CALLER, PORT, _tcp_table(tmp_path, [(CALLER, PORT, '06', 4242)])) is None
+    assert gateway.peer_uid(CALLER, PORT, _tcp_table(tmp_path, [(CALLER, PORT, '01', 4242),
+                                                                (CALLER, PORT, '01', 1001)])) is None
+
+
+async def _call(guard, client, server_addr=PORT):
+    sent, reached = [], []
+
+    async def app(scope, receive, send):
+        reached.append(scope['type'])
+        await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+        await send({'type': 'http.response.body', 'body': b'ok'})
+
+    guard.app = app
+
+    async def receive():
+        return {'type': 'http.request', 'body': b'', 'more_body': False}
+
+    async def send(msg):
+        sent.append(msg)
+
+    await guard({'type': 'http', 'client': client, 'server': server_addr}, receive, send)
+    return sent[0]['status'], reached
+
+
+async def test_write_port_answers_only_the_gateway_uid(tmp_path):
+    table = _tcp_table(tmp_path, [(CALLER, PORT, '01', 4242), (('127.0.0.1', 40313), PORT, '01', 1001)])
+    guard = gateway.PeerUidGuard(None, 4242, table)
+    assert await _call(guard, CALLER) == (200, ['http'])
+    assert await _call(guard, ('127.0.0.1', 40313)) == (403, [])     # another local user (agent)
+    assert await _call(guard, ('127.0.0.1', 40399)) == (403, [])     # not in the table: unknown is refused
+    assert await _call(guard, None) == (403, [])
+    with pytest.raises(RuntimeError):
+        await guard({'type': 'websocket', 'client': CALLER, 'server': PORT}, None, None)
+
+
+async def test_write_port_refuses_a_real_other_uid_connection():
+    """End to end on a real loopback socket: the caller is this process, so its uid passes and any
+    other uid is refused."""
+    import os
+    import socket
+    srv = socket.socket()
+    srv.bind(('127.0.0.1', 0))
+    srv.listen(1)
+    cli_sock = socket.create_connection(srv.getsockname())
+    conn, _ = srv.accept()
+    try:
+        client, here = conn.getpeername(), conn.getsockname()
+        assert gateway.peer_uid(client, here) == os.getuid()
+        assert await _call(gateway.PeerUidGuard(None, os.getuid()), client, here) == (200, ['http'])
+        assert await _call(gateway.PeerUidGuard(None, os.getuid() + 1), client, here) == (403, [])
+    finally:
+        for s in (conn, cli_sock, srv):
+            s.close()
 
 
 # ------------------------------------------------------------------ wire rules and parsing

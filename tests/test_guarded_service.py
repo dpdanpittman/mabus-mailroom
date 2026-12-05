@@ -9,7 +9,7 @@ from conftest import unwrap
 from fakes import FakeGmail, config_with
 from test_calendar import DictStore, Pipe, TTY
 
-from mabus_mailroom import cli, server
+from mabus_mailroom import cli, gateway, server
 from mabus_mailroom.calendar import CalendarClient, CalendarError
 from mabus_mailroom.config import (Config, MODE_READONLY, MODE_SEND, SCOPE_CALENDAR_EVENTS,
                                    SCOPE_CALENDAR_READONLY, SCOPE_COMPOSE, SCOPE_DRIVE_FILE)
@@ -44,7 +44,8 @@ def test_http_refused_before_binding(flags,msg,capsys):
 
 @pytest.mark.parametrize('flags,write', [([], False),
                                          (['--http-writes', '--no-confirm-send',
-                                           '--google-auth-socket', '/nonexistent-door.sock'], True)])
+                                           '--google-auth-socket', '/nonexistent-door.sock',
+                                           '--http-peer-user', '4242'], True)])
 def test_http_lists_real_tools_without_binding(monkeypatch,flags,write):
     cfg=config(); store=DictStore()
     monkeypatch.setattr(Config,'load',classmethod(lambda cls:cfg))
@@ -56,6 +57,10 @@ def test_http_lists_real_tools_without_binding(monkeypatch,flags,write):
         async with Client(s) as client:
             names.update(t.name for t in (await client.list_tools()).tools)
     monkeypatch.setattr(server.MCPServer,'run_streamable_http_async',capture)
+    async def capture_guarded(s,host,port,uid):
+        assert uid==4242
+        await capture(s)
+    monkeypatch.setattr(gateway,'run_guarded_http',capture_guarded)
     assert cli.main(['serve','--http','127.0.0.1:15161',*flags])==0
     writes={'create_draft','send_message','send_draft','create_event','update_event','delete_event','respond_to_event',
             'drive_create_file','drive_update_file','drive_trash_file','drive_copy_file','drive_share_file'}
