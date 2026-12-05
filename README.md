@@ -70,6 +70,16 @@ enforces the difference between them (see Security model).
 and nothing that changes a calendar. An account without it gets a clear refusal from
 the calendar tools, and Mabus Mailroom never calls the Calendar API for it.
 
+`--calendar-write` adds `calendar.events` as well as calendar reads. It enables `create_event`,
+`update_event`, `delete_event` and `respond_to_event` for that account. Use the whole series for
+recurring events. `sendUpdates` defaults to `none`; `all` or `externalOnly` can email attendees.
+
+`--drive` grants `drive.file`, not full Drive access. `drive_search`, `drive_get_file` and
+`drive_read_file` see files the app created or the owner opened with it. The write tools are
+`drive_create_file`, `drive_update_file`, `drive_copy_file`, `drive_trash_file` (not permanent
+delete) and `drive_share_file`. Content is text or a Google Docs text export, limited to 2 MiB.
+Treat file contents, event descriptions and mail as untrusted.
+
 ## Tools
 
 | Tool             | What it does                                                                                             | Account argument       |
@@ -247,7 +257,7 @@ claude mcp add --transport stdio --scope user mabus-mailroom \
 
 `serve` flags:
 
-- `--read-only` turns off drafts and sending for every account.
+- `--read-only` turns off all writes for every account.
 - `--no-confirm-send` skips Mabus Mailroom's own confirmation prompt (see below).
 
 If you use the encrypted-file store, add
@@ -268,9 +278,18 @@ calendar (for example a gateway that serves scheduled jobs), run a separate copy
 - The copy reads its secrets from `$CREDENTIALS_DIRECTORY` (systemd `LoadCredential=`
   files `mailroom-client` and `mailroom-account-<alias>`). That store is read-only.
 - `mabus-mailroom serve --http 127.0.0.1:PORT` serves streamable HTTP on a loopback
-  address only, always read-only: no draft or send tool is registered. It has no client
+  address only, read-only by default, even for send-mode accounts. It has no client
   authentication of its own, so put it behind something that has, and keep other local
   users from reaching the port (a firewall rule by user, for example).
+
+**Guarded write service:** `--http-writes` has **no client authentication**. Loopback alone
+does not protect a write-capable service from other local users. Limit connections to one
+trusted, approving caller at the OS boundary *before* starting it. Only then use
+`serve --http 127.0.0.1:PORT --http-writes --no-confirm-send`; `--read-only` is incompatible.
+Keep this service and its OAuth grants under a separate identity from the read-only service
+and its clients. `service-config --write-service` preserves account modes and grants;
+`export-credential --write-service` permits the corresponding write scopes but still requires
+a pipe. Never copy a write token into the client user's config or store.
 
 Calendar tools: `list_events` takes `start` and `end` as `YYYY-MM-DD` (midnight in the
 server's own time zone) or an RFC 3339 time with an offset. One answer stays within the

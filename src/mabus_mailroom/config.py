@@ -19,7 +19,21 @@ SCOPE_COMPOSE = "https://www.googleapis.com/auth/gmail.compose"
 # Optional, per account (`add <alias> --calendar`): read-only Google Calendar (calendarList.list, events.list).
 # Independent of the mail mode; it never allows a calendar write.
 SCOPE_CALENDAR_READONLY = "https://www.googleapis.com/auth/calendar.readonly"
-KNOWN_SCOPES = frozenset({SCOPE_READONLY, SCOPE_COMPOSE, SCOPE_CALENDAR_READONLY})
+# Optional, per account (`add <alias> --calendar-write`): event writes (events.insert/patch/delete).
+# The scope also covers reading events; calendar.readonly is still requested with it for calendarList.list.
+SCOPE_CALENDAR_EVENTS = "https://www.googleapis.com/auth/calendar.events"
+# Optional, per account (`add <alias> --drive`): Drive files the app created or that were opened with it.
+# drive.file, not full drive: it cannot see or change the rest of the user's Drive.
+SCOPE_DRIVE_FILE = "https://www.googleapis.com/auth/drive.file"
+KNOWN_SCOPES = frozenset({SCOPE_READONLY, SCOPE_COMPOSE, SCOPE_CALENDAR_READONLY, SCOPE_CALENDAR_EVENTS,
+                          SCOPE_DRIVE_FILE})
+# Scopes whose token can change something at Google. export-credential refuses them unless --write-service.
+WRITE_SCOPES = (SCOPE_COMPOSE, SCOPE_CALENDAR_EVENTS, SCOPE_DRIVE_FILE)
+
+# How each write scope is named in export-credential's refusals; the gmail.compose text is v0.3.0's, word for word.
+WRITE_SCOPE_LABELS = {SCOPE_COMPOSE: "gmail.compose (draft and send)",
+                      SCOPE_CALENDAR_EVENTS: "calendar.events (event writes)",
+                      SCOPE_DRIVE_FILE: "drive.file (Drive writes)"}
 
 MODE_READONLY = "readonly"
 MODE_DRAFTS = "drafts"
@@ -112,6 +126,14 @@ class Account:
     @property
     def can_calendar(self) -> bool:
         return SCOPE_CALENDAR_READONLY in self.scopes
+
+    @property
+    def can_calendar_write(self) -> bool:
+        return SCOPE_CALENDAR_EVENTS in self.scopes
+
+    @property
+    def can_drive(self) -> bool:
+        return SCOPE_DRIVE_FILE in self.scopes
 
 
 @dataclass

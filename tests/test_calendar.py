@@ -172,9 +172,11 @@ async def test_calendar_client_errors_are_typed():
             await CalendarClient(http, tok).list_calendars()
 
 
-def test_calendar_client_has_no_write_call():
+def test_calendar_client_surface_is_pinned():
+    """v0.4: reads plus exactly three write verbs (insert/patch/delete); no settings, ACL or color endpoint."""
     names = [n for n in dir(CalendarClient) if not n.startswith("__")]
-    assert set(names) == {"_get", "list_calendars", "list_events"}
+    assert set(names) == {"_get", "_request", "list_calendars", "list_events", "get_event",
+                          "create_event", "patch_event", "delete_event"}
 
 
 # ------------------------------------------------------------------ CLI and service copy

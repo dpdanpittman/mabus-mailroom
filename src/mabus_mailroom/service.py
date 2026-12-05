@@ -48,15 +48,32 @@ class GmailLike(Protocol):
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
-def _check_id(value: str, what: str) -> str:
+def _check_id(value: str, what: str, source: str = "search or get_thread") -> str:
     if not isinstance(value, str) or not _ID_RE.match(value):
-        raise ToolError(f"{what} must be the id string returned by search or get_thread")
+        raise ToolError(f"{what} must be the id string returned by {source}")
     return value
 
 
 class CalendarLike(Protocol):
     async def list_calendars(self) -> list[dict]: ...
     async def list_events(self, calendar_id: str, time_min: str, time_max: str, max_results: int) -> list[dict]: ...
+    async def get_event(self, calendar_id: str, event_id: str) -> dict: ...
+    async def create_event(self, calendar_id: str, body: dict, send_updates: str = "none") -> dict: ...
+    async def patch_event(self, calendar_id: str, event_id: str, body: dict, send_updates: str = "none") -> dict: ...
+    async def delete_event(self, calendar_id: str, event_id: str, send_updates: str = "none") -> dict: ...
+
+
+class DriveLike(Protocol):
+    async def search(self, query: str, page_size: int) -> dict: ...
+    async def get_file(self, file_id: str) -> dict: ...
+    async def read_media(self, file_id: str, max_bytes: int) -> bytes: ...
+    async def export(self, file_id: str, mime_type: str, max_bytes: int) -> bytes: ...
+    async def create_file(self, name: str, mime_type: str, content: bytes) -> dict: ...
+    async def update_file(self, file_id: str, name: str | None, mime_type: str, content: bytes | None) -> dict: ...
+    async def copy_file(self, file_id: str, name: str | None) -> dict: ...
+    async def trash_file(self, file_id: str) -> dict: ...
+    async def share_file(self, file_id: str, role: str, principal_type: str, email: str | None,
+                         send_notification_email: bool) -> dict: ...
 
 
 # "primary" or a calendar id as Google returns them (an address, or a group/import id ending in a Google domain)
@@ -65,6 +82,28 @@ CAL_ID_CHARS = 321          # the longest id _CAL_ID_RE accepts: list_calendars 
 MAX_EVENT_DAYS = 62
 MAX_EVENTS = 250
 EVENT_DESCRIPTION_CHARS = 600
+
+# calendar writes (`add <alias> --calendar-write`, scope calendar.events)
+EVENT_SUMMARY_CHARS = 500
+EVENT_LOCATION_CHARS = 500
+EVENT_WRITE_DESCRIPTION_CHARS = 8000
+MAX_ATTENDEES = 50
+SEND_UPDATES = ("none", "all", "externalOnly")
+RESPONSE_STATUSES = ("accepted", "declined", "tentative", "needsAction")
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_TZ_RE = re.compile(r"^[A-Za-z0-9_+\-/]{1,64}$")
+_EMAIL_RE = re.compile(r"^[^\s@,;]{1,64}@[^\s@,;]{1,255}$")
+
+# Drive (`add <alias> --drive`, scope drive.file): v1 is text and Google Docs export only
+DRIVE_QUERY_CHARS = 1000
+DRIVE_NAME_CHARS = 255
+DRIVE_CONTENT_BYTES = 2 * 1024 * 1024   # the v1 Drive cap, reads and writes
+GOOGLE_DOC_MIME = "application/vnd.google-apps.document"
+_TEXT_EXTRA_MIMES = ("application/json", "application/xml", "application/yaml", "application/x-yaml",
+                     "application/javascript", "application/x-sh", "text/csv")
+DRIVE_SHARE_ROLES = ("reader", "commenter", "writer")
+DRIVE_SHARE_TYPES = ("user", "anyone")
+DRIVE_MIME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+\-/]{2,99}$")
 
 
 def _parse_when(value: str, what: str) -> _dt.datetime:
@@ -90,6 +129,39 @@ def _when(v: dict | None) -> dict:
     return {"date_time": cap_field(v.get("dateTime"), 40), **({"time_zone": cap_field(v["timeZone"], 64)} if v.get("timeZone") else {})}
 
 
+def _event_view(e: dict, limits: Limits, *, with_link: bool = False) -> dict:
+    """The bounded view of one event, for reads and for write results alike."""
+    view = {
+        "id": cap_field(e.get("id"), 128),
+        "summary": cap_field(e.get("summary"), limits.subject_chars),
+        "start": _when(e.get("start")), "end": _when(e.get("end")),
+        "all_day": "date" in (e.get("start") or {}),
+        "location": cap_field(e.get("location"), limits.header_chars),
+        "description": cap_field(e.get("description"), EVENT_DESCRIPTION_CHARS),
+        "status": cap_field(e.get("status"), 16),
+        "organizer": cap_field((e.get("organizer") or {}).get("email"), 200),
+        "attendees": len(e.get("attendees") or []),
+        "transparency": cap_field(e.get("transparency"), 16),
+    }
+    if with_link:
+        view["html_link"] = cap_field(e.get("htmlLink"), 500)
+    return view
+
+
+def _drive_file_view(f: dict, limits: Limits) -> dict:
+    return {
+        "id": cap_field(f.get("id"), 128),
+        "name": cap_field(f.get("name"), limits.header_chars),
+        "mime_type": cap_field(f.get("mimeType"), 100),
+        "size": cap_field(f.get("size"), 32),
+        "created_time": cap_field(f.get("createdTime"), 40),
+        "modified_time": cap_field(f.get("modifiedTime"), 40),
+        "web_view_link": cap_field(f.get("webViewLink"), 500),
+        "trashed": bool(f.get("trashed")),
+        "owners": [cap_field((o or {}).get("emailAddress"), 200) for o in (f.get("owners") or [])[:5]],
+    }
+
+
 class RateLimiter:
     """Sliding one-minute window over tool calls (MCP spec: servers rate-limit tools)."""
 
@@ -108,9 +180,11 @@ class RateLimiter:
 class MultiGmail:
     def __init__(self, config: Config, clients: dict[str, GmailLike], limits: Limits = DEFAULT_LIMITS,
                  concurrency: int = 8, rate_limiter: RateLimiter | None = None, read_only: bool = False,
-                 unavailable: dict[str, str] | None = None, calendars: dict[str, CalendarLike] | None = None):
+                 unavailable: dict[str, str] | None = None, calendars: dict[str, CalendarLike] | None = None,
+                 drives: dict[str, DriveLike] | None = None):
         self.config = config
         self.calendars = calendars or {}
+        self.drives = drives or {}
         self.unavailable = unavailable or {}
         self.clients = clients
         self.limits = limits
@@ -399,18 +473,7 @@ class MultiGmail:
         for e in items[:n]:
             if e.get("status") == "cancelled":
                 continue
-            events.append({
-                "id": cap_field(e.get("id"), 128),
-                "summary": cap_field(e.get("summary"), self.limits.subject_chars),
-                "start": _when(e.get("start")), "end": _when(e.get("end")),
-                "all_day": "date" in (e.get("start") or {}),
-                "location": cap_field(e.get("location"), self.limits.header_chars),
-                "description": cap_field(e.get("description"), EVENT_DESCRIPTION_CHARS),
-                "status": cap_field(e.get("status"), 16),
-                "organizer": cap_field((e.get("organizer") or {}).get("email"), 200),
-                "attendees": len(e.get("attendees") or []),
-                "transparency": cap_field(e.get("transparency"), 16),
-            })
+            events.append(_event_view(e, self.limits))
         # one response stays within the same budget as the mail tools (limits.response_chars): later events are
         # dropped and the answer says so
         truncated = bool(getattr(items, "truncated", False)) or len(items) > n
@@ -420,6 +483,331 @@ class MultiGmail:
         data = {"account": acc.alias, "calendar_id": calendar_id, "start": t0.isoformat(), "end": t1.isoformat(),
                 "returned": len(events), "truncated": truncated, "events": events}
         return wrap_untrusted("events", data)
+
+    # ------------------------------------------------------------ calendar writes (calendar.events)
+
+    def calendar_write_account(self, alias: str) -> Account:
+        """Gate for the calendar write tools; every call checks the grant again."""
+        acc = self.account(alias)
+        if self.read_only:
+            raise ToolError("this server was started with --read-only; calendar writes are disabled")
+        if not acc.can_calendar_write or acc.alias not in self.calendars:
+            raise ToolError(f"account {alias!r} has no calendar-write permission; the owner re-runs "
+                            f"`mabus-mailroom add {alias} --calendar-write` (adds the calendar.events scope)")
+        return acc
+
+    def _check_calendar_write_args(self, calendar_id: str, send_updates: str) -> None:
+        if not isinstance(calendar_id, str) or not _CAL_ID_RE.fullmatch(calendar_id):
+            raise ToolError("calendar_id must be 'primary' or an id from list_calendars")
+        if send_updates not in SEND_UPDATES:
+            raise ToolError(f"send_updates must be one of {', '.join(SEND_UPDATES)}")
+
+    def _check_event_text(self, summary: str | None, description: str | None, location: str | None,
+                          *, need_summary: bool) -> None:
+        if need_summary and (not isinstance(summary, str) or not summary.strip()):
+            raise ToolError("summary is required: a short single-line title for the event")
+        for name, value, cap, single in (("summary", summary, EVENT_SUMMARY_CHARS, True),
+                                         ("location", location, EVENT_LOCATION_CHARS, True),
+                                         ("description", description, EVENT_WRITE_DESCRIPTION_CHARS, False)):
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise ToolError(f"{name} must be text")
+            if single and ("\r" in value or "\n" in value):
+                raise ToolError(f"{name} must be a single line")
+            if len(value) > cap:
+                raise ToolError(f"{name} is too long (at most {cap} characters)")
+
+    def _check_attendees(self, attendees) -> list[dict] | None:
+        if attendees is None:
+            return None
+        if not isinstance(attendees, (list, tuple)):
+            raise ToolError("attendees must be a list of email addresses")
+        if len(attendees) > MAX_ATTENDEES:
+            raise ToolError(f"too many attendees ({len(attendees)}); the limit is {MAX_ATTENDEES}")
+        out = []
+        for a in attendees:
+            if not isinstance(a, str) or not _EMAIL_RE.fullmatch(a.strip()) or a != a.strip():
+                raise ToolError(f"attendee {a!r} is not an email address")
+            out.append({"email": a})
+        return out
+
+    def _event_when(self, value: str | None, what: str, time_zone: str | None) -> dict | None:
+        """One start/end for a write: YYYY-MM-DD (all-day) or an RFC 3339 time, plus an optional IANA time zone."""
+        if value is None:
+            return None
+        if not isinstance(value, str) or len(value) > 40:
+            raise ToolError(f"{what} must be YYYY-MM-DD or an RFC 3339 time with offset")
+        if _DATE_ONLY_RE.fullmatch(value):
+            return {"date": value}
+        out = {"dateTime": _parse_when(value, what).isoformat()}
+        if time_zone:
+            out["timeZone"] = time_zone
+        return out
+
+    def _check_time_zone(self, time_zone) -> None:
+        if time_zone in (None, ""):
+            return
+        if not isinstance(time_zone, str) or not _TZ_RE.fullmatch(time_zone):
+            raise ToolError("time_zone must be an IANA zone name such as America/Denver")
+
+    async def create_event(self, account: str, calendar_id: str = "primary", summary: str | None = None,
+                           start: str | None = None, end: str | None = None, time_zone: str | None = None,
+                           description: str | None = None, location: str | None = None,
+                           attendees=None, send_updates: str = "none") -> str:
+        self._rate.check()
+        acc = self.calendar_write_account(account)
+        self._check_calendar_write_args(calendar_id, send_updates)
+        self._check_event_text(summary, description, location, need_summary=True)
+        self._check_time_zone(time_zone)
+        if start is None or end is None:
+            raise ToolError("start and end are required (YYYY-MM-DD or an RFC 3339 time)")
+        t0, t1 = _parse_when(start, "start"), _parse_when(end, "end")
+        if bool(_DATE_ONLY_RE.fullmatch(start)) != bool(_DATE_ONLY_RE.fullmatch(end)):
+            raise ToolError("an all-day event takes date-only start and end (YYYY-MM-DD for both)")
+        if t1 <= t0:
+            raise ToolError("end must be after start")
+        if t1 - t0 > _dt.timedelta(days=MAX_EVENT_DAYS):
+            raise ToolError(f"at most {MAX_EVENT_DAYS} days per event")
+        body: dict = {"summary": summary}
+        body["start"], body["end"] = self._event_when(start, "start", time_zone), self._event_when(end, "end", time_zone)
+        if description is not None:
+            body["description"] = description
+        if location is not None:
+            body["location"] = location
+        invited = self._check_attendees(attendees)
+        if invited is not None:
+            body["attendees"] = invited
+        created = await self._call(self.calendars[acc.alias].create_event(calendar_id, body, send_updates))
+        return wrap_untrusted("event", {"account": acc.alias, "calendar_id": calendar_id,
+                                        "created": True, "event": _event_view(created, self.limits, with_link=True)})
+
+    async def update_event(self, account: str, event_id: str, calendar_id: str = "primary",
+                           summary: str | None = None, start: str | None = None, end: str | None = None,
+                           time_zone: str | None = None, description: str | None = None,
+                           location: str | None = None, attendees=None, send_updates: str = "none") -> str:
+        self._rate.check()
+        acc = self.calendar_write_account(account)
+        _check_id(event_id, "event_id", "list_events")
+        self._check_calendar_write_args(calendar_id, send_updates)
+        self._check_time_zone(time_zone)
+        self._check_event_text(summary, description, location, need_summary=False)
+        body: dict = {}
+        if summary is not None:
+            body["summary"] = summary
+        if description is not None:
+            body["description"] = description
+        if location is not None:
+            body["location"] = location
+        if start is not None:
+            body["start"] = self._event_when(start, "start", time_zone)
+        if end is not None:
+            body["end"] = self._event_when(end, "end", time_zone)
+        invited = self._check_attendees(attendees)
+        if invited is not None:
+            body["attendees"] = invited
+        if not body:
+            raise ToolError("give at least one change: summary, start, end, time zone, description, location or attendees")
+        # only the whole series in v1: no instance id, no recurrence field is ever sent
+        cal = self.calendars[acc.alias]
+        await self._whole_event(cal, calendar_id, event_id)
+        updated = await self._call(cal.patch_event(calendar_id, event_id, body, send_updates))
+        return wrap_untrusted("event", {"account": acc.alias, "calendar_id": calendar_id,
+                                        "updated": True, "event": _event_view(updated, self.limits, with_link=True)})
+
+    async def _whole_event(self, cal: CalendarLike, calendar_id: str, event_id: str) -> dict:
+        event = await self._call(cal.get_event(calendar_id, event_id))
+        if event.get("recurringEventId"):
+            raise ToolError("individual occurrences cannot be edited; use the whole series id")
+        return event
+
+    async def delete_event(self, account: str, event_id: str, calendar_id: str = "primary",
+                           send_updates: str = "none") -> str:
+        self._rate.check()
+        acc = self.calendar_write_account(account)
+        _check_id(event_id, "event_id", "list_events")
+        self._check_calendar_write_args(calendar_id, send_updates)
+        cal = self.calendars[acc.alias]
+        await self._whole_event(cal, calendar_id, event_id)
+        await self._call(cal.delete_event(calendar_id, event_id, send_updates))
+        return wrap_untrusted("event", {"account": acc.alias, "calendar_id": calendar_id,
+                                        "event_id": event_id, "deleted": True})
+
+    async def respond_to_event(self, account: str, event_id: str, response_status: str,
+                               calendar_id: str = "primary", send_updates: str = "none") -> str:
+        self._rate.check()
+        acc = self.calendar_write_account(account)
+        _check_id(event_id, "event_id", "list_events")
+        self._check_calendar_write_args(calendar_id, send_updates)
+        if response_status not in RESPONSE_STATUSES:
+            raise ToolError(f"response_status must be one of {', '.join(RESPONSE_STATUSES)}")
+        event = await self._whole_event(self.calendars[acc.alias], calendar_id, event_id)
+        current = event.get("attendees") or []
+        mine = None
+        for a in current:
+            if a.get("self") or (acc.email and str(a.get("email", "")).lower() == acc.email.lower()):
+                mine = a
+                break
+        if mine is None:
+            raise ToolError(f"account {acc.alias!r} is not an attendee of event {event_id}; there is nothing to respond to")
+        # Google's attendeesOmitted flag updates this participant, rather than
+        # replacing a possibly truncated (or concurrently changed) attendee list.
+        updated = await self._call(self.calendars[acc.alias].patch_event(
+            calendar_id, event_id, {"attendeesOmitted": True, "attendees": [
+                {"email": mine["email"], "responseStatus": response_status}]}, send_updates))
+        return wrap_untrusted("event", {"account": acc.alias, "calendar_id": calendar_id,
+                                        "responded": response_status,
+                                        "event": _event_view(updated, self.limits, with_link=True)})
+
+    # ------------------------------------------------------------ drive (drive.file)
+
+    def drive_account(self, alias: str) -> Account:
+        acc = self.account(alias)
+        if not acc.can_drive or acc.alias not in self.drives:
+            raise ToolError(f"account {alias!r} has no Drive permission; the owner re-runs "
+                            f"`mabus-mailroom add {alias} --drive` (adds the drive.file scope)")
+        return acc
+
+    def drive_write_account(self, alias: str) -> Account:
+        acc = self.drive_account(alias)
+        if self.read_only:
+            raise ToolError("this server was started with --read-only; Drive writes are disabled")
+        return acc
+
+    def _check_drive_id(self, file_id: str) -> str:
+        if not isinstance(file_id, str) or not _ID_RE.match(file_id):
+            raise ToolError("file_id must be the id string returned by drive_search or drive_get_file")
+        return file_id
+
+    def _check_drive_name(self, name: str | None) -> None:
+        if name is None:
+            return
+        if not isinstance(name, str) or not name.strip() or "\r" in name or "\n" in name:
+            raise ToolError("name must be a non-empty single line")
+        if len(name) > DRIVE_NAME_CHARS:
+            raise ToolError(f"name is too long (at most {DRIVE_NAME_CHARS} characters)")
+
+    def _check_drive_text_mime(self, mime_type: str) -> None:
+        if not isinstance(mime_type, str) or not mime_type.startswith("text/") \
+                or not DRIVE_MIME_RE.fullmatch(mime_type):
+            raise ToolError("mime_type must be a text/* type such as text/plain (v1 writes text files only)")
+
+    def _check_drive_content(self, content: str) -> None:
+        if not isinstance(content, str):
+            raise ToolError("content must be text")
+        if len(content.encode("utf-8")) > DRIVE_CONTENT_BYTES:
+            raise ToolError(f"content is larger than the {DRIVE_CONTENT_BYTES // (1024 * 1024)} MiB cap")
+
+    async def drive_search(self, account: str, query: str, max_results: int = 20) -> str:
+        self._rate.check()
+        acc = self.drive_account(account)
+        if not isinstance(query, str) or len(query) > DRIVE_QUERY_CHARS:
+            raise ToolError(f"query must be a Drive search string of at most {DRIVE_QUERY_CHARS} characters")
+        n = max(1, min(int(max_results), self.limits.max_search_results))
+        data = await self._call(self.drives[acc.alias].search(query, n))
+        files = [_drive_file_view(f, self.limits) for f in (data.get("files") or [])[:n]]
+        return wrap_untrusted("drive_files", {"account": acc.alias, "query": query, "returned": len(files),
+                                              "more": bool(data.get("nextPageToken")), "files": files})
+
+    async def drive_get_file(self, account: str, file_id: str) -> str:
+        self._rate.check()
+        acc = self.drive_account(account)
+        self._check_drive_id(file_id)
+        meta = await self._call(self.drives[acc.alias].get_file(file_id))
+        return wrap_untrusted("drive_file", {"account": acc.alias, "file": _drive_file_view(meta, self.limits)})
+
+    async def drive_read_file(self, account: str, file_id: str) -> str:
+        self._rate.check()
+        acc = self.drive_account(account)
+        self._check_drive_id(file_id)
+        drive = self.drives[acc.alias]
+        meta = await self._call(drive.get_file(file_id))
+        mime = meta.get("mimeType") or ""
+        if mime == GOOGLE_DOC_MIME:
+            raw = await self._call(drive.export(file_id, "text/plain", DRIVE_CONTENT_BYTES))
+            note = "exported from Google Docs as plain text"
+        elif mime.startswith("text/") or mime in _TEXT_EXTRA_MIMES:
+            raw = await self._call(drive.read_media(file_id, DRIVE_CONTENT_BYTES))
+            note = None
+        else:
+            raise ToolError(f"v1 reads text files and Google Docs exports only; this file is {mime[:100] or 'of an unknown type'}. "
+                            "Use drive_get_file for its metadata.")
+        text, truncated = truncate(clean_text(raw.decode("utf-8", "replace")), self.limits.attachment_text_chars)
+        data = {"account": acc.alias, "file": _drive_file_view(meta, self.limits),
+                "text": text, "text_truncated": truncated, **({"note": note} if note else {})}
+        return wrap_untrusted("drive_content", data)
+
+    async def drive_create_file(self, account: str, name: str, content: str = "",
+                                mime_type: str = "text/plain") -> str:
+        self._rate.check()
+        acc = self.drive_write_account(account)
+        self._check_drive_name(name)
+        self._check_drive_text_mime(mime_type)
+        self._check_drive_content(content)
+        created = await self._call(self.drives[acc.alias].create_file(
+            name, mime_type, content.encode("utf-8")))
+        return wrap_untrusted("drive_file", {"account": acc.alias, "created": True,
+                                             "note": "the file is private until you share it",
+                                             "file": _drive_file_view(created, self.limits)})
+
+    async def drive_update_file(self, account: str, file_id: str, name: str | None = None,
+                                content: str | None = None, mime_type: str = "text/plain") -> str:
+        self._rate.check()
+        acc = self.drive_write_account(account)
+        self._check_drive_id(file_id)
+        self._check_drive_name(name)
+        if name is None and content is None:
+            raise ToolError("give a new name, new text content, or both")
+        if content is not None:
+            self._check_drive_text_mime(mime_type)
+            self._check_drive_content(content)
+        updated = await self._call(self.drives[acc.alias].update_file(
+            file_id, name, mime_type if content is not None else "text/plain",
+            content.encode("utf-8") if content is not None else None))
+        return wrap_untrusted("drive_file", {"account": acc.alias, "updated": True,
+                                             "file": _drive_file_view(updated, self.limits)})
+
+    async def drive_copy_file(self, account: str, file_id: str, name: str | None = None) -> str:
+        self._rate.check()
+        acc = self.drive_write_account(account)
+        self._check_drive_id(file_id)
+        self._check_drive_name(name)
+        copied = await self._call(self.drives[acc.alias].copy_file(file_id, name))
+        return wrap_untrusted("drive_file", {"account": acc.alias, "copied": True,
+                                             "file": _drive_file_view(copied, self.limits)})
+
+    async def drive_trash_file(self, account: str, file_id: str) -> str:
+        self._rate.check()
+        acc = self.drive_write_account(account)
+        self._check_drive_id(file_id)
+        trashed = await self._call(self.drives[acc.alias].trash_file(file_id))
+        return wrap_untrusted("drive_file", {"account": acc.alias, "trashed": True,
+                                             "note": "moved to trash; emptying the trash stays with the owner",
+                                             "file": _drive_file_view(trashed, self.limits)})
+
+    async def drive_share_file(self, account: str, file_id: str, role: str, principal_type: str = "user",
+                               email: str | None = None, send_notification_email: bool = False) -> str:
+        self._rate.check()
+        acc = self.drive_write_account(account)
+        self._check_drive_id(file_id)
+        if role not in DRIVE_SHARE_ROLES:
+            raise ToolError(f"role must be one of {', '.join(DRIVE_SHARE_ROLES)}; ownership never moves")
+        if principal_type not in DRIVE_SHARE_TYPES:
+            raise ToolError(f"type must be one of {', '.join(DRIVE_SHARE_TYPES)}")
+        if principal_type == "user":
+            if not isinstance(email, str) or not _EMAIL_RE.fullmatch(email or ""):
+                raise ToolError("sharing with one user needs their email address")
+        elif email:
+            raise ToolError("type 'anyone' takes no email address")
+        permission = await self._call(self.drives[acc.alias].share_file(
+            file_id, role, principal_type, email if principal_type == "user" else None,
+            bool(send_notification_email)))
+        return wrap_untrusted("drive_permission", {
+            "account": acc.alias, "file_id": file_id,
+            "permission": {"id": cap_field(permission.get("id"), 128),
+                           "role": cap_field(permission.get("role"), 32),
+                           "type": cap_field(permission.get("type"), 32),
+                           "email_address": cap_field(permission.get("emailAddress"), 200)}})
 
     async def get_attachment(self, account: str, message_id: str, part_id: str) -> str:
         self._rate.check()
