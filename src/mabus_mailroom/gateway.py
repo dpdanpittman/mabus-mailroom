@@ -59,14 +59,16 @@ class GoogleAuthTransport(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         method = request.method
+        if request.url.scheme != "https" or request.url.port not in (None, 443) or request.url.userinfo:
+            raise GatewayMisdirect("expected HTTPS on the default Google port without userinfo")
         try:
             target = request.url.raw_path.decode("ascii", "strict")
         except UnicodeDecodeError:
             raise GatewayMisdirect("request target is not ASCII") from None
         try:
             gw.check_host_call(request.url.host, method, target)
-        except gw.TargetRefused as exc:
-            raise GatewayMisdirect(f"{request.url.host}{target}: {exc}") from None
+        except gw.TargetRefused:
+            raise GatewayMisdirect("request is outside the fixed Google destinations") from None
         body = await gw.request_body(request)
         headers = {gw.ALIAS_HEADER: self._alias}
         content_type = request.headers.get("content-type")

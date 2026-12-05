@@ -217,6 +217,8 @@ async def test_frontend_cannot_reach_token_or_leave_the_families(tmp_path):
         assert status == 403
         status, _, _ = await answer('POST', '/gmail/v1/users/me/messages/send', [('x-mailroom-alias', 'other')])
         assert status == 403 and not fg.token_calls()
+        status, _, _ = await answer('POST', '/gmail/v1/users/me/labels', [('x-mailroom-alias', 'home')])
+        assert status == 403 and not fg.token_calls()
         # headers the frontend invented are dropped, not forwarded: the adapter builds its own
         await answer('GET', '/gmail/v1/users/me/labels',
                      [('x-mailroom-alias', 'home'), ('authorization', 'Bearer stolen'),
@@ -513,9 +515,13 @@ async def test_door_refuses_hosts_outside_the_families(tmp_path):
     try:
         async with httpx.AsyncClient(transport=gateway.GoogleAuthTransport('home', inner)) as http:
             for url in ('https://oauth2.googleapis.com/token', 'https://example.com/gmail/v1/users/me/labels',
-                        'https://www.googleapis.com/gmail/v1/users/me/labels'):
-                with pytest.raises(gateway.GatewayMisdirect):
-                    await http.get(url)
+                        'https://www.googleapis.com/gmail/v1/users/me/labels',
+                        'http://gmail.googleapis.com/gmail/v1/users/me/labels',
+                        'https://gmail.googleapis.com:444/gmail/v1/users/me/labels',
+                        'https://user@gmail.googleapis.com/gmail/v1/users/me/labels'):
+                with pytest.raises(gateway.GatewayMisdirect) as refusal:
+                    await http.get(url, params={'q': 'private-search'})
+                assert 'private-search' not in str(refusal.value)
     finally:
         await app.aclose()
         await gate.aclose()
