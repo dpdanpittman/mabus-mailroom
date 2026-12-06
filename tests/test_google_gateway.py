@@ -1,14 +1,15 @@
 """The Google gateway split: the write door and the google-auth adapter, all offline.
 
-No test opens a socket. The door's clients run against an ``httpx.MockTransport`` standing in
-for the adapter socket, the adapter runs against an ``httpx.MockTransport`` standing in for
-the mabus gate, and the adapter's socket layer is exercised only through its pure parse and
-refusal helpers. Real Gmail/Calendar/Drive client classes are used throughout, so the paths,
-methods, content types and error mapping are the ones production sends.
+The door and adapter normally use ``httpx.MockTransport`` in these tests. Socket framing
+tests put the real adapter connection on a local Unix socket, still with a fake mabus gate.
+Real Gmail/Calendar/Drive client classes exercise the paths, methods, content types and
+error mapping used in production.
 """
 
+import asyncio
 import base64
 import json
+import os
 import time
 from urllib.parse import parse_qsl
 
@@ -702,6 +703,69 @@ async def test_write_port_refuses_a_real_other_uid_connection():
 
 
 # ------------------------------------------------------------------ wire rules and parsing
+
+@pytest.fixture
+async def adapter_socket(tmp_path):
+    fg = FakeGate(access={'rt-home': 'at-home'})
+    app, gate = make_app(tmp_path, fg)
+    path = str(tmp_path / 'api.sock')
+
+    async def connection(reader, writer):
+        await ga._connection(app, reader, writer, {os.getuid()})
+
+    try:
+        async with await asyncio.start_unix_server(connection, path=path):
+            yield path, fg
+    finally:
+        await app.aclose()
+        await gate.aclose()
+
+
+async def test_adapter_accepts_get_without_content_length(adapter_socket):
+    path, fg = adapter_socket
+    target = '/gmail/v1/users/me/labels'
+    async with httpx.AsyncClient(transport=gw.unix_async_transport(path)) as client:
+        response = await client.get(f'http://adapter{target}', headers={gw.ALIAS_HEADER: 'home'})
+    assert 'content-length' not in response.request.headers
+    assert response.status_code == 200
+    call, = fg.api_calls()
+    assert (call['method'], call['target'], call['body']) == ('GET', gw.GATE_ROUTE + target, b'')
+
+
+async def test_adapter_accepts_post_with_content_length(adapter_socket):
+    path, fg = adapter_socket
+    target = '/gmail/v1/users/me/drafts'
+    payload = b'{"message":{"raw":"dGVzdA"}}'
+    async with httpx.AsyncClient(transport=gw.unix_async_transport(path)) as client:
+        response = await client.post(f'http://adapter{target}', content=payload,
+                                     headers={gw.ALIAS_HEADER: 'home', 'content-type': 'application/json'})
+    assert response.status_code == 200
+    call, = fg.api_calls()
+    assert (call['method'], call['target'], call['body']) == ('POST', gw.GATE_ROUTE + target, payload)
+
+
+@pytest.mark.parametrize(('framing', 'message'), [
+    *((b'Content-Length: ' + value + b'\r\n', 'malformed content-length')
+      for value in (b'', b'-1', b'1 2', b'abc', b'+5', b'0, 0', b'\xb2')),
+    (b'Content-Length: 0\r\ncontent-length: 0\r\n', 'malformed content-length'),
+    (b'Transfer-Encoding: chunked\r\n', 'transfer-encoding is not accepted'),
+])
+async def test_adapter_refuses_unsupported_framing(adapter_socket, framing, message):
+    path, fg = adapter_socket
+    reader, writer = await asyncio.open_unix_connection(path)
+    try:
+        writer.write(b'GET /gmail/v1/users/me/labels HTTP/1.1\r\nHost: adapter\r\n'
+                     b'X-Mailroom-Alias: home\r\nConnection: close\r\n' + framing + b'\r\n')
+        await writer.drain()
+        response = await asyncio.wait_for(reader.read(), timeout=5)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+    head, body = response.split(b'\r\n\r\n', 1)
+    assert head.startswith(b'HTTP/1.1 400 ')
+    assert json.loads(body)['error']['message'] == message
+    assert not fg.calls
+
 
 def test_credential_file_names_match_the_sealed_layout():
     assert CredentialsDirStore.file_name(CLIENT_KEY) == 'mailroom-client'

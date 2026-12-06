@@ -246,6 +246,8 @@ def parse_head(head: bytes) -> tuple[str, str, list[tuple[str, str]]]:
         n = name.decode("latin-1").lower()
         v = value.strip(b" \t").decode("latin-1")
         if n in seen:
+            if n == "content-length":
+                raise WireError(400, "malformed content-length")
             raise WireError(400, f"duplicate header {n}")
         seen.add(n)
         headers.append((n, v))
