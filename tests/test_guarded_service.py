@@ -42,7 +42,9 @@ def test_http_refused_before_binding(flags,msg,capsys):
     assert msg in capsys.readouterr().err
 
 
-@pytest.mark.parametrize('flags,write', [([],False), (['--http-writes','--no-confirm-send'],True)])
+@pytest.mark.parametrize('flags,write', [([], False),
+                                         (['--http-writes', '--no-confirm-send',
+                                           '--google-auth-socket', '/nonexistent-door.sock'], True)])
 def test_http_lists_real_tools_without_binding(monkeypatch,flags,write):
     cfg=config(); store=DictStore()
     monkeypatch.setattr(Config,'load',classmethod(lambda cls:cfg))
