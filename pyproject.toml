@@ -19,7 +19,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://mabus.ai/mabus-mailroom"
-Source = "https://github.com/dpdanpittman/mabus-mailroom"
+Source = "https://github.com/thesiclab/mabus-mailroom"
 Privacy = "https://mabus.ai/mabus-mailroom/privacy"
 Terms = "https://mabus.ai/mabus-mailroom/terms"
 
