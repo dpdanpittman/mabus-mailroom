@@ -1,0 +1,2 @@
+# Test fixture, not a secret: RUN_TOKEN in tests/test_google_gateway.py is a fake run token used only with httpx.MockTransport.
+ab3cba119920a06922134404b365338982bce307:tests/test_google_gateway.py:generic-api-key:32
