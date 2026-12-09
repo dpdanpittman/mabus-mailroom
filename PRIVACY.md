@@ -128,6 +128,6 @@ The same text is published at https://mabus.ai/mabus-mailroom/privacy.
 ## Contact
 
 Questions about this policy or about Mabus Mailroom: open an issue at
-https://github.com/dpdanpittman/mabus-mailroom/issues.
+https://github.com/thesiclab/mabus-mailroom/issues.
 
 Last updated 2026-12-04.

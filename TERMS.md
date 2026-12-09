@@ -47,6 +47,6 @@ The same text is published at https://mabus.ai/mabus-mailroom/terms.
 ## Contact
 
 Questions about these terms or about Mabus Mailroom: open an issue at
-https://github.com/dpdanpittman/mabus-mailroom/issues.
+https://github.com/thesiclab/mabus-mailroom/issues.
 
 Last updated 2026-11-23.
